@@ -300,6 +300,72 @@ function filterComps(listings, query, refPrice) {
   return comps.slice(0, 12).map(({ _score, ...rest }) => rest);
 }
 
+// Similar-products fallback (v1.2): when no exact brand+item comps exist,
+// search a VERY similar product from a different brand — same product type
+// and key specs/size from the title (e.g. Snow Joe electric snowblower
+// 21-inch -> other brands' electric snowblowers around that size). If
+// nothing genuinely close exists, return nothing rather than stretching.
+const SPEC_UNIT = /^\d+(\.\d+)?(in|inch|ft|v|ah|mah|lb|kg|oz|ml|l|w|hp|cc|gal|mm|cm|qt)?$/;
+function isSpecToken(t) { return SPEC_UNIT.test(t); }
+function specValue(t) { const m = String(t).match(/^(\d+(?:\.\d+)?)/); return m ? parseFloat(m[1]) : null; }
+function similarQuery(query) {
+  const qt = tokens(query);
+  // Drop brand (first token) and brand model codes (letter+digit mixes that
+  // aren't spec/size tokens like 20v or 21). Keep type + spec tokens.
+  const rest = qt.slice(1).filter(t =>
+    isSpecToken(t) || !(/[a-z]/.test(t) && /\d/.test(t)));
+  return rest.slice(0, 5).join(' ');
+}
+function filterSimilarComps(listings, simQuery, refPrice, brand) {
+  const qt = tokens(simQuery);
+  if (!qt.length) return [];
+  const typeTokens = qt.filter(t => !isSpecToken(t));
+  const specTokens = qt.filter(isSpecToken);
+  if (!typeTokens.length) return [];
+  // Very similar: nearly all product-type tokens must be present
+  // (all of them when there are 1-2, all-but-one when 3+).
+  const needType = typeTokens.length <= 2 ? typeTokens.length : typeTokens.length - 1;
+  const brandToken = brand ? tokens(brand)[0] : null;
+  let comps = (listings || [])
+    .filter(l => l && typeof l.price === 'number' && !isJunkPrice(l.price, refPrice))
+    .filter(l => !(typeof refPrice === 'number' && refPrice > 0 && l.price > refPrice * 1.25))
+    .filter(l => {
+      const lt = tokens(l.title);
+      const ltSet = new Set(lt);
+      for (let i = 0; i + 1 < lt.length; i++) ltSet.add(lt[i] + lt[i + 1]); // snow blower -> snowblower
+      // Different brand only — but a brand word that's part of the product
+      // type (Snow Joe -> "snow" in snow blower) doesn't count as the brand.
+      if (brandToken && ltSet.has(brandToken) &&
+          (!typeTokens.some(t => t !== brandToken && t.includes(brandToken)) ||
+           ltSet.has(qt[0]))) return false;
+      const typeHits = typeTokens.filter(t => ltSet.has(t)).length;
+      if (typeHits < needType) return false;
+      // Key specs/size: every spec in the title needs a close value in the
+      // listing (within 30%), e.g. 21-inch vs 18/24-inch ok, 12-inch not.
+      for (const spec of specTokens) {
+        const want = specValue(spec);
+        if (want == null || want <= 0) continue;
+        const unit = spec.replace(/^[\d.]+/, '');
+        const close = lt.some(t => {
+          if (!isSpecToken(t)) return false;
+          const got = specValue(t);
+          if (got == null) return false;
+          const gotUnit = t.replace(/^[\d.]+/, '');
+          if (unit && gotUnit && unit !== gotUnit) return false;
+          return Math.abs(got - want) / want <= 0.3;
+        });
+        if (!close) return false;
+      }
+      return true;
+    });
+  comps = dedupeListings(comps);
+  if (comps.length >= 4) {
+    const med = median(comps.map(c => c.price));
+    if (med) comps = comps.filter(c => c.price >= med * 0.25 && c.price <= med * 3);
+  }
+  return comps.slice(0, 12);
+}
+
 function summarizeComps(comps, scope) {
   const prices = comps.map(c => c.price);
   return {
@@ -434,6 +500,12 @@ function usedCaSearchUrl(query, scope = 'alberta') {
     ? `${base}&keywords=${encodeURIComponent(query)}`
     : `${base}&filter_province=alberta&keywords=${encodeURIComponent(query)}`;
 }
+// Alberta Craigslist sites that actually exist (verified 2026-12-12:
+// calgary/edmonton/lethbridge/reddeer resolve; medicinehat,
+// grandeprairie, fortmcmurray, banff do not). Alberta pass uses all
+// four; Canada expansion adds big-city sites only when Alberta is thin.
+const CRAIGSLIST_ALBERTA = ['calgary', 'edmonton', 'lethbridge', 'reddeer'];
+const CRAIGSLIST_CANADA_EXTRA = ['vancouver', 'toronto', 'winnipeg'];
 function craigslistSearchUrl(city, query) {
   return `https://${city}.craigslist.org/search/sss?query=${encodeURIComponent(query)}`;
 }
@@ -450,14 +522,102 @@ function retailSearchUrls(query) {
   ];
 }
 
+
+// ---------- v1.2: background catalog ----------
+// DealForager returns max 91 products per request, but the last item's
+// cursor fields (a/p/s/d/u/l) fetch the next page (verified live
+// 2026-12-12: page 2 = 91 fresh ASINs, zero overlap). The server sweeps
+// cursor pages in the background and merges everything into an in-memory
+// catalog keyed by ASIN, so search/filters can see beyond one page.
+function catalogMerge(catalog, deals, now = Date.now()) {
+  let added = 0, updated = 0;
+  for (const deal of deals || []) {
+    if (!deal || !deal.asin) continue;
+    const prev = catalog.get(deal.asin);
+    const clean = { ...deal };
+    delete clean.eventId; delete clean.eventType;
+    delete clean.oldUsedPrice; delete clean.eventAt; delete clean.fromCatalog;
+    catalog.set(deal.asin, {
+      ...clean,
+      catalogFirstSeenAt: prev ? prev.catalogFirstSeenAt : now,
+      catalogSeenAt: now,
+    });
+    if (prev) updated++; else added++;
+  }
+  return { added, updated, size: catalog.size };
+}
+function catalogPrune(catalog, now = Date.now(), maxAgeMs = 7 * 24 * 3600 * 1000, maxSize = 30000) {
+  let removed = 0;
+  for (const [asin, deal] of catalog) {
+    if (now - (deal.catalogSeenAt || 0) > maxAgeMs) { catalog.delete(asin); removed++; }
+  }
+  if (catalog.size > maxSize) {
+    const oldest = [...catalog.values()]
+      .sort((a, b) => (a.catalogSeenAt || 0) - (b.catalogSeenAt || 0));
+    for (const deal of oldest.slice(0, catalog.size - maxSize)) {
+      catalog.delete(deal.asin); removed++;
+    }
+  }
+  return removed;
+}
+function sortDeals(deals, sort) {
+  const by = {
+    '0': (a, b) => (b.dealScore ?? -Infinity) - (a.dealScore ?? -Infinity),
+    '1': (a, b) => (b.discountPct ?? -1) - (a.discountPct ?? -1),
+    '2': (a, b) => (b.savings ?? -Infinity) - (a.savings ?? -Infinity),
+    '3': (a, b) => (a.usedPrice ?? Infinity) - (b.usedPrice ?? Infinity),
+    '4': (a, b) => String(b.lastChange || '').localeCompare(String(a.lastChange || '')),
+  }[String(sort)] || null;
+  return by ? deals.slice().sort(by) : deals.slice();
+}
+// Catalog matches for a search/filter set. Search terms are ANDed
+// substrings of the title, '-term' excludes (same as live-hit gating).
+function catalogSearch(catalog, f = {}, now = Date.now()) {
+  const maxAgeMs = f.maxAgeMs ?? 7 * 24 * 3600 * 1000;
+  const terms = String(f.search || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const cats = Array.isArray(f.categories) ? f.categories.filter(Boolean) : [];
+  const out = [];
+  for (const deal of catalog.values()) {
+    if (now - (deal.catalogSeenAt || 0) > maxAgeMs) continue;
+    const title = String(deal.title || '').toLowerCase();
+    let ok = true;
+    for (const term of terms) {
+      if (term.startsWith('-')) { if (title.includes(term.slice(1))) { ok = false; break; } }
+      else if (!title.includes(term)) { ok = false; break; }
+    }
+    if (!ok) continue;
+    if (cats.length && !cats.includes(deal.category)) continue;
+    if (f.minSavings && (deal.discountPct ?? 0) < Number(f.minSavings)) continue;
+    if (f.minDifference && (deal.savings ?? 0) < Number(f.minDifference)) continue;
+    if (f.minUsed && (deal.usedPrice ?? 0) < Number(f.minUsed)) continue;
+    if (f.maxUsed && (deal.usedPrice ?? Infinity) > Number(f.maxUsed)) continue;
+    out.push({ ...deal, fromCatalog: true });
+  }
+  return sortDeals(out, f.sort).slice(0, f.limit || 300);
+}
+// Fresh server page wins on duplicates; catalog fills beyond it.
+function mergeDealLists(fresh, catalogMatches, sort, limit = 300) {
+  const seen = new Set();
+  const merged = [];
+  for (const deal of [...(fresh || []), ...(catalogMatches || [])]) {
+    if (!deal || !deal.asin || seen.has(deal.asin)) continue;
+    seen.add(deal.asin);
+    merged.push(deal);
+  }
+  return sortDeals(merged, sort).slice(0, limit);
+}
+
 module.exports = {
   CATEGORIES_CA, CATEGORY_BY_ROOTCAT, imageUrl, normalizeProduct, normalizeEvent,
   average, median, isDoubleMoney, marginRatio, resaleQuery,
   summarizeEbaySold, parseKijijiListings, summarizeLocal,
   ebaySoldSearchUrl, kijijiSearchUrl, marketplaceSearchUrl,
   isJunkPrice, tokens, matchScore, dedupeListings, filterComps, summarizeComps,
+  similarQuery, filterSimilarComps,
   decodeHtml, parseJsonLdListings, parseTownPostListings, parseUsedCaListings,
   parsePoshmarkSold, parseRetailListings,
   townpostSearchUrl, usedCaSearchUrl, craigslistSearchUrl, poshmarkSoldUrl,
   retailSearchUrls,
+  catalogMerge, catalogPrune, catalogSearch, mergeDealLists, sortDeals,
+  CRAIGSLIST_ALBERTA, CRAIGSLIST_CANADA_EXTRA,
 };

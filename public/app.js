@@ -13,6 +13,8 @@ const state = {
   alertCount: 0,
   firstLivePoll: true,
   config: {},
+  catalog: null,
+  displayLimit: 100,
 };
 function resaleOf(asin) {
   if (!state.resale.has(asin)) state.resale.set(asin, {});
@@ -30,7 +32,7 @@ function localProfit(deal) {
 function filters() {
   return {
     search: $('search').value.trim(),
-    category: $('category').value,
+    categories: [...document.querySelectorAll('.categoryCheck:checked')].map(el => el.value),
     sort: $('sort').value,
     minSavings: $('minSavings').value,
     minDifference: $('minDifference').value,
@@ -42,6 +44,7 @@ function filters() {
     blocklist: $('blocklist').value,
     onlyWatch: $('onlyWatch').checked,
     alertMinProfit: $('alertMinProfit').value,
+    eventTypes: [...document.querySelectorAll('.eventType:checked')].map(el => el.value),
   };
 }
 function keywords(str) {
@@ -49,7 +52,17 @@ function keywords(str) {
 }
 function matchesClientFilters(deal, f) {
   const title = deal.title.toLowerCase();
-  if (f.category && deal.category !== f.category) return false;
+  // Event-type filter: live hits carry an eventType; main-list deals don't
+  // (DealForager's product feed has none), so they always pass this check.
+  if (deal.eventType && f.eventTypes && !f.eventTypes.includes(deal.eventType)) return false;
+  // Search text also gates live hits client-side (main list is server-searched).
+  if (deal.eventType && f.search) {
+    for (const term of f.search.toLowerCase().split(/\s+/).filter(Boolean)) {
+      if (term.startsWith('-')) { if (title.includes(term.slice(1))) return false; }
+      else if (!title.includes(term)) return false;
+    }
+  }
+  if (f.categories && f.categories.length && !f.categories.includes(deal.category)) return false;
   if (keywords(f.blocklist).some(k => title.includes(k))) return false;
   const watch = keywords(f.watchlist);
   if (f.onlyWatch && watch.length && !watch.some(k => title.includes(k))) return false;
@@ -86,6 +99,7 @@ async function api(path) {
 function serverParams(f, cursor) {
   const p = new URLSearchParams();
   if (f.search) p.set('search', f.search);
+  if (f.categories && f.categories.length) p.set('categories', f.categories.join(','));
   // DealForager sorts: 0 rating, 1 discount%, 2 $diff, 3 price low, 4 recent.
   // price-desc, profit and margin are done client-side on top of rating order.
   p.set('sort', ['0', '1', '2', '3', '4'].includes(f.sort) ? f.sort : '0');
@@ -97,19 +111,25 @@ function serverParams(f, cursor) {
   return p;
 }
 
+let loadSeq = 0;
 async function loadDeals(append = false) {
+  const seq = ++loadSeq;
   const f = filters();
   $('statusText').textContent = 'loading deals…';
   try {
     const cursor = append && state.deals.length ? state.deals[state.deals.length - 1]._cursor : null;
     const data = await api('/api/deals?' + serverParams(f, cursor));
+    if (seq !== loadSeq) return; // a newer filter reload superseded this one
     const fresh = data.deals.filter(d => !state.deals.some(x => x.asin === d.asin));
     state.deals = append ? state.deals.concat(fresh) : data.deals;
+    if (!append) state.displayLimit = 100;
+    if (data.catalog) state.catalog = data.catalog;
     $('loadMore').classList.toggle('hidden', data.deals.length < 20);
     $('statusText').textContent = 'updated ' + new Date(data.fetchedAt).toLocaleTimeString();
     render();
-    queueLocalChecks(visibleDeals());
-    queueLocalChecks(state.deals);
+    renderLiveHits();
+    pruneLocalQueue();
+    queueLocalChecks(renderedDeals()); // only rendered, filter-passing deals get checked
   } catch (err) {
     $('statusText').textContent = 'deal feed error: ' + err.message;
   }
@@ -182,14 +202,17 @@ function ebayBox(deal, ebay) {
 function localLinksHtml(local) {
   if (!local || !local.links) return '';
   const L = local.links;
-  return `<div class="srcLinks">
+  return `<div class="srcWrap"><button type="button" class="srcToggle" aria-expanded="false">Sources ▸</button>
+  <div class="srcLinks hidden">
     <a href="${esc(L.kijiji)}" target="_blank" rel="noopener">Kijiji ↗</a>
     <a href="${esc(L.townpost)}" target="_blank" rel="noopener">TownPost ↗</a>
     <a href="${esc(L.usedca)}" target="_blank" rel="noopener">Used.ca ↗</a>
     <a href="${esc(L.craigslistCalgary)}" target="_blank" rel="noopener">Craigslist Calgary ↗</a>
     <a href="${esc(L.craigslistEdmonton)}" target="_blank" rel="noopener">Craigslist Edmonton ↗</a>
+    ${L.craigslistLethbridge ? `<a href="${esc(L.craigslistLethbridge)}" target="_blank" rel="noopener">Craigslist Lethbridge ↗</a>` : ''}
+    ${L.craigslistRedDeer ? `<a href="${esc(L.craigslistRedDeer)}" target="_blank" rel="noopener">Craigslist Red Deer ↗</a>` : ''}
     <a href="${esc(L.marketplace)}" target="_blank" rel="noopener">Marketplace ↗</a>
-  </div>`;
+  </div></div>`;
 }
 
 function localBox(deal, r) {
@@ -207,17 +230,18 @@ function localBox(deal, r) {
   const scopeLabel = local.scope === 'canada' ? 'Canada-wide (Alberta was thin)' : 'Alberta';
   const rows = local.items.map(i =>
     `<tr><td>${i.url ? `<a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.title.slice(0, 40))}</a>` : esc(i.title.slice(0, 40))}<br><span class="small">${esc(i.source)}${i.location ? ' · ' + esc(i.location) : ''}</span></td><td>${money(i.price)}</td></tr>`).join('');
+  const simTag = local.similar ? ' <span class="similarTag">SIMILAR product</span>' : '';
   const tip = `<span class="tip" tabindex="0" data-extra="${esc(deal.asin)}">${money(local.avgAsking)}
-    <span class="tipBody"><strong>Local asking prices</strong> for “${esc(local.query)}” (${scopeLabel})
+    <span class="tipBody"><strong>${local.similar ? 'Similar-product asking prices (not the exact item)' : 'Local asking prices'}</strong> for “${esc(local.similar ? (local.similarQuery || local.query) : local.query)}” (${scopeLabel})
       <table>${rows}</table>
-      <span class="small">Average of ${local.count} comparable listing${local.count === 1 ? '' : 's'}${local.lowConfidence ? ' — low confidence, fewer than 3 found' : ''}. Asking prices, not confirmed sold; local sales often close below asking. Junk/placeholder prices excluded.</span>
+      <span class="small">${local.similar ? 'No exact local comps found — these are the same kind of product from other brands. ' : ''}Average of ${local.count} comparable listing${local.count === 1 ? '' : 's'}${local.lowConfidence ? ' — low confidence, fewer than 3 found' : ''}. Asking prices, not confirmed sold; local sales often close below asking. Junk/placeholder prices excluded.</span>
       <span class="extraInfo" data-extra-info="${esc(deal.asin)}"><span class="small">Hover/tap loads retail ceiling + Poshmark sold…</span></span>
     </span></span>`;
   return `<div class="resaleBox">
-    <div class="label"><span>Local asking avg · ${scopeLabel === 'Alberta' ? 'AB' : 'Canada'}</span>${x2Badge(deal.usedPrice, local.avgAsking)}</div>
+    <div class="label"><span>Local asking avg · ${scopeLabel === 'Alberta' ? 'AB' : 'Canada'}${simTag}</span>${x2Badge(deal.usedPrice, local.avgAsking)}</div>
     <div class="big">${tip}</div>
     <div class="small">avg of ${local.count} · ${money(local.lowAsking)}–${money(local.highAsking)}${local.lowConfidence ? ' · ⚠ low confidence' : ''} · asking, not sold</div>
-    ${profit != null ? `<div class="profit ${profit >= 0 ? 'pos' : 'neg'}">est. local profit ${money(profit)}</div>` : ''}
+    ${profit != null ? `<div class="profit ${profit >= 0 ? 'pos' : 'neg'}">est. local profit${local.similar ? ' (similar)' : ''} ${money(profit)}</div>` : ''}
     ${localLinksHtml(local)}
   </div>`;
 }
@@ -232,7 +256,7 @@ function cardHtml(deal) {
   const liveSummary = deal.eventType
     ? `<div class="liveSummary">${money(deal.usedPrice)} Warehouse${deal.discountPct != null ? ` · ${deal.discountPct}% off on Amazon` : ''} · ${
         avg != null
-          ? `local resale avg ${money(avg)}${profit != null ? ` · est. profit ${money(profit)}${deal.usedPrice ? ` (${(avg / deal.usedPrice).toFixed(1)}x)` : ''}` : ''}`
+          ? `local resale avg ${money(avg)}${r && r.local && r.local.similar ? ' (similar product)' : ''}${profit != null ? ` · est. profit ${money(profit)}${deal.usedPrice ? ` (${(avg / deal.usedPrice).toFixed(1)}x)` : ''}` : ''}`
           : 'local resale still checking…'}</div>`
     : '';
   return `<article class="card ${deal.eventType ? 'live-new' : ''}" data-asin="${esc(deal.asin)}">
@@ -259,11 +283,26 @@ function cardHtml(deal) {
   </article>`;
 }
 
+function renderedDeals() { return visibleDeals().slice(0, state.displayLimit); }
+function updateCatalogInfo() {
+  const el = $('catalogInfo');
+  if (!el) return;
+  const c = state.catalog;
+  el.textContent = c
+    ? `· catalog ${c.size.toLocaleString('en-CA')} items${c.building ? ' (building in background)' : ''}`
+    : '';
+}
 function render() {
   const list = visibleDeals();
-  $('grid').innerHTML = list.map(cardHtml).join('');
+  const shown = list.slice(0, state.displayLimit);
+  $('grid').innerHTML = shown.map(cardHtml).join('');
   $('emptyMsg').classList.toggle('hidden', list.length > 0);
-  $('resultInfo').textContent = `${list.length} of ${state.deals.length} loaded deals shown`;
+  $('loadMore').classList.toggle('hidden', shown.length >= list.length && state.deals.length < 20);
+  $('loadMore').textContent = shown.length < list.length
+    ? `Show more deals (${shown.length} of ${list.length} matching shown)` : 'Load more deals';
+  $('resultInfo').textContent = `${list.length} matching deals · showing ${shown.length} · ${state.deals.length} loaded`;
+  updateCatalogInfo();
+  updateLocalProgress();
   bindCardButtons($('grid'));
 }
 // Re-render after local prices fill in: full render only when sorting or
@@ -294,6 +333,14 @@ function refreshDealCard(asin) {
 }
 function bindCardButtons(root) {
   if (!root) return;
+  root.querySelectorAll('.srcToggle').forEach(btn => {
+    btn.onclick = () => {
+      const links = btn.parentElement.querySelector('.srcLinks');
+      const open = links.classList.toggle('hidden') === false;
+      btn.setAttribute('aria-expanded', String(open));
+      btn.textContent = open ? 'Sources ▾' : 'Sources ▸';
+    };
+  });
   root.querySelectorAll('[data-check]').forEach(btn => {
     btn.onclick = () => {
       const deal = state.deals.find(d => d.asin === btn.dataset.check) ||
@@ -325,17 +372,58 @@ async function checkEbay(deal, btn) {
 // ---------- automatic local checks (client queue, visible first) ----------
 const localQueue = [];
 let localRunning = 0;
-function queueLocalChecks(deals) {
+function queueLocalChecks(deals, front = false) {
+  const fresh = [];
   for (const deal of deals) {
+    // Cap the backlog: only the first ~60 filter-passing deals queue;
+    // the rest queue as earlier checks finish (never the whole catalog).
+    if (!front && localQueue.length + localRunning + fresh.length >= 60) break;
     const r = resaleOf(deal.asin);
     if (r.localStatus) continue;
     r.localStatus = 'queued';
-    localQueue.push(deal);
+    fresh.push(deal);
   }
+  if (front) localQueue.unshift(...fresh); else localQueue.push(...fresh);
+  updateLocalProgress();
   pumpLocalQueue();
 }
+// v1.2: drop queued (not yet running) checks for deals the current filters
+// no longer show, so filter changes don't leave a backlog of stale checks.
+function pruneLocalQueue() {
+  const f = filters();
+  const keepAsins = new Set([
+    ...renderedDeals().map(d => d.asin),
+    ...displayedLiveHits(f).map(d => d.asin),
+  ]);
+  for (let i = localQueue.length - 1; i >= 0; i--) {
+    const deal = localQueue[i];
+    if (!keepAsins.has(deal.asin)) {
+      localQueue.splice(i, 1);
+      const r = resaleOf(deal.asin);
+      if (r.localStatus === 'queued') delete r.localStatus;
+      delete deal._alertPending;
+    }
+  }
+  updateLocalProgress();
+}
+function updateLocalProgress() {
+  const el = $('localProgress');
+  if (!el) return;
+  const f = filters();
+  const asins = new Set([
+    ...renderedDeals().map(d => d.asin),
+    ...displayedLiveHits(f).map(d => d.asin),
+  ]);
+  if (!asins.size) { el.textContent = ''; return; }
+  let done = 0;
+  for (const asin of asins) {
+    const r = state.resale.get(asin);
+    if (r && r.localStatus === 'done') done++;
+  }
+  el.textContent = `· local resale checked ${done} of ${asins.size}`;
+}
 function pumpLocalQueue() {
-  while (localRunning < 3 && localQueue.length) {
+  while (localRunning < 4 && localQueue.length) {
     const deal = localQueue.shift();
     const r = resaleOf(deal.asin);
     if (r.localStatus === 'done') continue;
@@ -349,12 +437,14 @@ function pumpLocalQueue() {
         r.localStatus = 'done';
         localRunning--;
         refreshDealCard(deal.asin);
+        updateLocalProgress();
         for (const live of state.liveDeals) {
           if (live.asin === deal.asin && live._alertPending) {
             delete live._alertPending;
             maybeAlert(live);
           }
         }
+        queueLocalChecks(renderedDeals());
         pumpLocalQueue();
       });
   }
@@ -422,7 +512,7 @@ function notificationBody(deal) {
     deal.title.slice(0, 110),
     `Warehouse ${money(deal.usedPrice)}${deal.discountPct != null ? ` · ${deal.discountPct}% off on Amazon` : ''}${deal.newPrice ? ` (new ${money(deal.newPrice)})` : ''}`,
     avg != null
-      ? `Local resale avg ${money(avg)}${profit != null ? ` · est. profit ${money(profit)}${deal.usedPrice ? ` (${(avg / deal.usedPrice).toFixed(1)}x)` : ''}` : ''}`
+      ? `Local resale avg ${money(avg)}${(state.resale.get(deal.asin) || {}).local?.similar ? ' (similar product)' : ''}${profit != null ? ` · est. profit ${money(profit)}${deal.usedPrice ? ` (${(avg / deal.usedPrice).toFixed(1)}x)` : ''}` : ''}`
       : 'Local resale still checking…',
   ];
   return lines.join('\n');
@@ -435,15 +525,20 @@ function alertThreshold() {
 }
 function maybeAlert(deal) {
   if (!$('alertsOn').checked) return;
+  // v1.2: no beep/popup/badge until the local price check has completed,
+  // even with no profit threshold set. The Live hit card itself already
+  // appeared immediately; only the alert waits.
+  const r = state.resale.get(deal.asin);
+  if (!r || r.localStatus !== 'done') {
+    deal._alertPending = true;
+    queueLocalChecks([deal], true);
+    return;
+  }
+  if (!matchesClientFilters(deal, filters())) return; // filtered out meanwhile
   const threshold = alertThreshold();
   if (threshold == null || isNaN(threshold)) { alertDeal(deal); return; }
-  const r = state.resale.get(deal.asin);
-  if (r && r.localStatus === 'done') {
-    const profit = localProfit(deal);
-    if (profit != null && profit >= threshold) alertDeal(deal);
-  } else {
-    deal._alertPending = true; // decide when auto local check completes
-  }
+  const profit = localProfit(deal);
+  if (profit != null && profit >= threshold) alertDeal(deal);
 }
 function alertDeal(deal) {
   state.alertCount++;
@@ -452,42 +547,52 @@ function alertDeal(deal) {
   badge.classList.remove('hidden');
   document.title = `(${state.alertCount}) Deal Sniper — Canada Warehouse`;
   if ($('soundOn').checked) beep();
-  if ('Notification' in window && Notification.permission === 'granted') {
+  if ($('notifyToggle').checked && 'Notification' in window && Notification.permission === 'granted') {
     new Notification('Deal sniper hit: ' + money(deal.usedPrice) +
       (deal.discountPct != null ? ` (${deal.discountPct}% off)` : ''), {
       body: notificationBody(deal), tag: deal.asin,
     });
   }
 }
+function displayedLiveHits(f = filters()) {
+  return state.liveDeals.filter(d => matchesClientFilters(d, f));
+}
 function renderLiveHits() {
+  const shown = displayedLiveHits();
   const wrap = $('liveHitsWrap');
-  wrap.classList.toggle('hidden', state.liveDeals.length === 0);
-  $('liveHits').innerHTML = state.liveDeals.map(cardHtml).join('');
+  wrap.classList.toggle('hidden', shown.length === 0);
+  $('liveHits').innerHTML = shown.map(cardHtml).join('');
   bindCardButtons($('liveHits'));
+  updateLocalProgress();
 }
 async function pollLive() {
   try {
     const data = await api('/api/live?after=' + state.lastEventId);
     $('liveDot').classList.add('on');
+    if (data.catalog) { state.catalog = data.catalog; updateCatalogInfo(); }
     if (data.latestId) state.lastEventId = data.latestId;
     const f = filters();
     const fresh = data.events.filter(e => !state.liveSeen.has(e.eventId));
     fresh.forEach(e => state.liveSeen.add(e.eventId));
     if (!state.firstLivePoll) {
-      const hits = fresh.filter(e =>
-        (e.eventType === 'new' || e.eventType === 'reactivated' || e.eventType === 'priced' ||
-          (e.eventType === 'price_change' && e.oldUsedPrice != null && e.usedPrice < e.oldUsedPrice)) &&
-        matchesClientFilters(e, f) &&
-        (!keywords(f.watchlist).length || isWatchHit(e, f) || !f.onlyWatch));
-      // If a watchlist is set, only watchlist hits alert; otherwise any filter match does.
-      const alertHits = keywords(f.watchlist).length ? hits.filter(e => isWatchHit(e, f)) : hits;
-      if (alertHits.length) {
-        state.liveDeals = alertHits.concat(state.liveDeals).slice(0, 24);
+      // Store every candidate hit; display/alerts apply current filters.
+      // That way loosening a filter (e.g. unchecking categories) brings
+      // back hits that arrived while they were filtered out.
+      const candidates = fresh.filter(e =>
+        e.eventType === 'new' || e.eventType === 'reactivated' || e.eventType === 'priced' ||
+        (e.eventType === 'price_change' && e.oldUsedPrice != null && e.usedPrice < e.oldUsedPrice));
+      if (candidates.length) {
+        state.liveDeals = candidates.concat(state.liveDeals).slice(0, 48);
+        const hits = candidates.filter(e =>
+          matchesClientFilters(e, f) &&
+          (!keywords(f.watchlist).length || isWatchHit(e, f) || !f.onlyWatch));
+        // If a watchlist is set, only watchlist hits alert; otherwise any filter match does.
+        const alertHits = keywords(f.watchlist).length ? hits.filter(e => isWatchHit(e, f)) : hits;
         renderLiveHits();
-        // Kick off auto local checks right away; the Live hit card fills
-        // in resale/profit when done (no second OS notification).
-        queueLocalChecks(alertHits);
-        alertHits.forEach(maybeAlert);
+        if (alertHits.length) {
+          queueLocalChecks(alertHits, true);
+          alertHits.forEach(maybeAlert);
+        }
       }
     }
     state.firstLivePoll = false;
@@ -507,22 +612,39 @@ function refreshPresetSelect() {
     names.map(n => `<option>${esc(n)}</option>`).join('');
 }
 function applyFilters(f) {
-  $('search').value = f.search || ''; $('category').value = f.category || '';
-  $('sort').value = f.sort || '0'; $('minSavings').value = f.minSavings || '';
+  $('search').value = f.search || '';
+  const cats = Array.isArray(f.categories) ? f.categories
+    : (f.category ? [f.category] : []); // migrate old single-category presets
+  document.querySelectorAll('.categoryCheck').forEach(el => {
+    el.checked = cats.includes(el.value);
+  });
+  $('sort').value = f.sort || '4'; $('minSavings').value = f.minSavings || '';
   $('minDifference').value = f.minDifference || ''; $('minUsed').value = f.minUsed || '';
   $('maxUsed').value = f.maxUsed || ''; $('minProfit').value = f.minProfit || '';
   $('maxProfit').value = f.maxProfit || ''; $('watchlist').value = f.watchlist || '';
   $('blocklist').value = f.blocklist || ''; $('onlyWatch').checked = !!f.onlyWatch;
   $('alertMinProfit').value = f.alertMinProfit || '';
+  if (Array.isArray(f.eventTypes)) {
+    document.querySelectorAll('.eventType').forEach(el => {
+      el.checked = f.eventTypes.includes(el.value);
+    });
+  }
 }
 
 // ---------- wiring ----------
 async function init() {
   try {
     state.config = await api('/api/config');
-    const sel = $('category');
+    if (state.config.catalog) state.catalog = state.config.catalog;
+    const checks = $('categoryChecks');
     for (const c of state.config.categories || []) {
-      const o = document.createElement('option'); o.value = c; o.textContent = c; sel.appendChild(o);
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox'; box.className = 'categoryCheck'; box.value = c;
+      label.appendChild(box);
+      label.appendChild(document.createTextNode(' ' + c));
+      checks.appendChild(label);
+      checks.appendChild(document.createTextNode(' '));
     }
     const warnings = [];
     if (!state.config.passwordSet) warnings.push('⚠ APP_PASSWORD is not set on the server — anyone with this link can open it. Set it in Render → Environment.');
@@ -532,28 +654,87 @@ async function init() {
 
   refreshPresetSelect();
 
-  // Every filter auto-applies as you type — no Search button (v1.1).
-  // Client-side filters re-render instantly (debounced); search text and
-  // server sorts re-query DealForager through our server, debounced.
-  const renderDebounced = debounce(() => { render(); queueLocalChecks(visibleDeals()); }, 250);
+  // Every filter auto-applies as you type — no Search button.
+  // v1.2 filter spec: any adjustment (1) instantly removes non-matching
+  // deals already on screen, main list AND Live hits, and (2) keeps
+  // pulling fresh matching deals — numeric filters and search re-query
+  // the server (debounced), and the live feed keeps flowing through the
+  // same filters. Local checks queue only for deals passing the filters.
+  const applyClientFiltersNow = () => {
+    render();
+    renderLiveHits();
+    pruneLocalQueue();
+    queueLocalChecks(renderedDeals());
+    queueLocalChecks(displayedLiveHits(), true);
+  };
+  const renderDebounced = debounce(applyClientFiltersNow, 250);
   const reloadDebounced = debounce(() => loadDeals(false), 450);
-  $('search').addEventListener('input', reloadDebounced);
-  for (const id of ['minSavings', 'minDifference', 'minUsed', 'maxUsed',
-    'minProfit', 'maxProfit', 'watchlist', 'blocklist']) {
+  $('search').addEventListener('input', () => { applyClientFiltersNow(); reloadDebounced(); });
+  // Numeric server filters: instant on-screen filter + debounced re-pull
+  // of a fresh matching page (v1.2 bug fix — v1.1 only narrowed the
+  // already-loaded deals).
+  for (const id of ['minSavings', 'minDifference', 'minUsed', 'maxUsed']) {
+    $(id).addEventListener('input', () => { applyClientFiltersNow(); reloadDebounced(); });
+  }
+  for (const id of ['minProfit', 'maxProfit', 'watchlist', 'blocklist']) {
     $(id).addEventListener('input', renderDebounced);
   }
-  for (const id of ['category', 'onlyWatch']) $(id).addEventListener('change', renderDebounced);
+  $('onlyWatch').addEventListener('change', applyClientFiltersNow);
+  document.querySelectorAll('.categoryCheck').forEach(el =>
+    el.addEventListener('change', () => { applyClientFiltersNow(); reloadDebounced(); }));
+  $('categoryAll').addEventListener('click', () => {
+    document.querySelectorAll('.categoryCheck').forEach(el => { el.checked = false; });
+    applyClientFiltersNow(); reloadDebounced();
+  });
+  document.querySelectorAll('.eventType').forEach(el =>
+    el.addEventListener('change', applyClientFiltersNow));
   $('sort').addEventListener('change', () => {
     if (['0', '1', '2', '3', '4'].includes($('sort').value)) reloadDebounced();
     else renderDebounced();
   });
 
-  $('loadMore').addEventListener('click', () => loadDeals(true));
+  const showMore = () => {
+    if (visibleDeals().length > state.displayLimit) {
+      state.displayLimit += 100;
+      render();
+      queueLocalChecks(renderedDeals());
+    } else loadDeals(true);
+  };
+  $('loadMore').addEventListener('click', showMore);
+  // Progressive rendering: auto-reveal the next 100 matches as he scrolls,
+  // so thousands of catalog matches never render (or queue checks) at once.
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting) &&
+          visibleDeals().length > state.displayLimit) showMore();
+    }, { rootMargin: '600px' }).observe($('scrollSentinel'));
+  }
   $('clearLive').addEventListener('click', () => {
     state.liveDeals = []; state.alertCount = 0;
     $('alertBadge').classList.add('hidden');
     document.title = 'Deal Sniper — Canada Warehouse';
     renderLiveHits();
+  });
+
+  // Day/night toggle (remembered). Night is the original theme, unchanged.
+  const THEME_KEY = 'dealSniperTheme';
+  const applyTheme = theme => {
+    document.documentElement.dataset.theme = theme;
+    $('themeToggle').textContent = theme === 'day' ? '🌙 Night' : '☀ Day';
+  };
+  applyTheme(localStorage.getItem(THEME_KEY) === 'day' ? 'day' : 'night');
+  $('themeToggle').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'day' ? 'night' : 'day';
+    localStorage.setItem(THEME_KEY, next);
+    applyTheme(next);
+  });
+
+  // Pop-up notifications on/off (remembered), separate from the browser
+  // permission button. Off = no OS pop-ups; beep/badge/Live hits unchanged.
+  const NOTIFY_KEY = 'dealSniperNotifyPopups';
+  $('notifyToggle').checked = localStorage.getItem(NOTIFY_KEY) !== 'off';
+  $('notifyToggle').addEventListener('change', () => {
+    localStorage.setItem(NOTIFY_KEY, $('notifyToggle').checked ? 'on' : 'off');
   });
 
   // Volume slider (remembered) + test beep.

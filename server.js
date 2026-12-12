@@ -48,30 +48,124 @@ async function fetchJson(url, opts = {}, timeoutMs = 15000) {
   } finally { clearTimeout(timer); }
 }
 
+// ---------- background catalog (v1.2) ----------
+// Slowly sweeps DealForager cursor pages (91/page, cursor = last item's
+// a/p/s/d/u/l fields, verified live) across every sort, merging into an
+// in-memory catalog so search/filters see beyond one 91-deal page.
+// Runs ONLY while a client has asked recently (tab open); one slice
+// every 4s, exponential backoff on error/block. In-memory only: rebuilds
+// after Render spin-down/restart, which is fine.
+const catalog = new Map();
+const CATALOG_MAX = 30000;
+const CATALOG_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const catalogState = {
+  slices: 0, requests: 0, sortIdx: 0, cursor: null, pagesInSort: 0,
+  sweeping: false, error: null, backoffMs: 4000, lastSliceAt: 0,
+  lastClientAsk: 0, startedAt: Date.now(),
+};
+const CATALOG_SORTS = ['4', '0', '1', '2', '3']; // recent first, then rating/discount/$/price
+const CATALOG_PAGES_PER_SORT = 80;
+function catalogStatus() {
+  return {
+    size: catalog.size, slices: catalogState.slices,
+    building: Date.now() - catalogState.lastClientAsk < 2 * 60 * 1000,
+    sort: CATALOG_SORTS[catalogState.sortIdx],
+    pageInSort: catalogState.pagesInSort,
+    lastSliceAt: catalogState.lastSliceAt || null,
+    error: catalogState.error,
+  };
+}
+function mergeIntoCatalog(deals) {
+  lib.catalogMerge(catalog, deals);
+  lib.catalogPrune(catalog, Date.now(), CATALOG_MAX_AGE_MS, CATALOG_MAX);
+}
+
 // ---------- DealForager feed ----------
 const PRODUCT_PARAMS = ['search', 'sort', 'minSavings', 'minDifference',
   'minUsed', 'maxUsed', 'minNew', 'maxNew', 'a', 'p', 's', 'd', 'u', 'l'];
 
-async function getDeals(query) {
-  const params = new URLSearchParams({ domain: DOMAIN_CA });
-  for (const k of PRODUCT_PARAMS) {
-    const v = query.get(k);
-    if (v != null && v !== '') params.set(k, v.slice(0, 200));
-  }
-  const key = 'deals:' + params.toString();
-  const hit = cacheGet(key);
-  if (hit) return hit;
+async function fetchProductsPage(params) {
+  catalogState.requests++;
   const { status, json } = await fetchJson(`${DEALFORAGER_BASE}/api/products?${params}`, {
     headers: { 'user-agent': UA, accept: 'application/json' },
   });
   if (status !== 200 || !Array.isArray(json)) {
     throw new Error(`DealForager products request failed (HTTP ${status})`);
   }
-  const deals = json.map(lib.normalizeProduct).filter(Boolean);
-  const result = { deals, fetchedAt: new Date().toISOString(), count: deals.length };
-  cacheSet(key, result, 60 * 1000);
-  return result;
+  return json.map(lib.normalizeProduct).filter(Boolean);
 }
+
+async function getDeals(query) {
+  catalogState.lastClientAsk = Date.now();
+  const params = new URLSearchParams({ domain: DOMAIN_CA });
+  for (const k of PRODUCT_PARAMS) {
+    const v = query.get(k);
+    if (v != null && v !== '') params.set(k, v.slice(0, 200));
+  }
+  const key = 'deals:' + params.toString();
+  let fresh = cacheGet(key);
+  if (!fresh) {
+    fresh = await fetchProductsPage(params);
+    cacheSet(key, fresh, 60 * 1000);
+  }
+  mergeIntoCatalog(fresh);
+  const isCursorPage = ['a', 'p', 's', 'd', 'u', 'l'].some(k => query.get(k));
+  const categories = (query.get('categories') || '').split(',').map(x => x.trim()).filter(Boolean);
+  const catalogMatches = isCursorPage ? [] : lib.catalogSearch(catalog, {
+    search: query.get('search') || '',
+    categories,
+    minSavings: query.get('minSavings'), minDifference: query.get('minDifference'),
+    minUsed: query.get('minUsed'), maxUsed: query.get('maxUsed'),
+    sort: query.get('sort') || '0', limit: 5000, maxAgeMs: CATALOG_MAX_AGE_MS,
+  });
+  const deals = isCursorPage ? fresh
+    : lib.mergeDealLists(fresh, catalogMatches, query.get('sort') || '0', 5000);
+  const freshAsins = new Set(fresh.map(d => d.asin));
+  return {
+    deals, fetchedAt: new Date().toISOString(), count: deals.length,
+    freshCount: fresh.length,
+    catalogCount: deals.filter(d => !freshAsins.has(d.asin)).length,
+    catalog: catalogStatus(),
+  };
+}
+
+// One catalog slice: next cursor page of the current sort. Advances to
+// the next sort when a sort runs dry / hits its page cap, then cycles.
+async function catalogSlice() {
+  if (catalogState.sweeping) return;
+  if (Date.now() - catalogState.lastClientAsk > 2 * 60 * 1000) return; // tab closed: don't hammer
+  if (Date.now() - catalogState.lastSliceAt < catalogState.backoffMs) return;
+  catalogState.sweeping = true;
+  catalogState.lastSliceAt = Date.now();
+  try {
+    const params = new URLSearchParams({
+      domain: DOMAIN_CA, sort: CATALOG_SORTS[catalogState.sortIdx],
+    });
+    if (catalogState.cursor) {
+      for (const [k, v] of Object.entries(catalogState.cursor)) if (v) params.set(k, v);
+    }
+    const deals = await fetchProductsPage(params);
+    mergeIntoCatalog(deals);
+    catalogState.slices++;
+    catalogState.pagesInSort++;
+    catalogState.error = null;
+    catalogState.backoffMs = 4000;
+    const last = deals[deals.length - 1];
+    if (deals.length < 20 || !last || !last._cursor ||
+        catalogState.pagesInSort >= CATALOG_PAGES_PER_SORT) {
+      catalogState.sortIdx = (catalogState.sortIdx + 1) % CATALOG_SORTS.length;
+      catalogState.cursor = null;
+      catalogState.pagesInSort = 0;
+    } else {
+      catalogState.cursor = last._cursor;
+    }
+  } catch (err) {
+    catalogState.error = String(err.message || err);
+    catalogState.backoffMs = Math.min(catalogState.backoffMs * 2, 120000);
+  } finally { catalogState.sweeping = false; }
+}
+const catalogTimer = setInterval(catalogSlice, 4000);
+if (catalogTimer.unref) catalogTimer.unref();
 
 // Live events: poll upstream at most every 5s (v1.1; was 15s), and only
 // while someone has the page open (a client asked recently). Buffer the
@@ -91,6 +185,7 @@ async function pollLive() {
       throw new Error(`livefeed HTTP ${status}`);
     }
     const fresh = json.events.map(lib.normalizeEvent).filter(Boolean);
+    mergeIntoCatalog(fresh);
     const seen = new Set(live.events.map(e => e.eventId));
     for (const e of fresh) if (!seen.has(e.eventId)) live.events.push(e);
     live.events = live.events.slice(-500);
@@ -104,11 +199,12 @@ async function pollLive() {
 }
 async function getLive(after) {
   live.lastClientAsk = Date.now();
+  catalogState.lastClientAsk = Date.now();
   await pollLive();
   const events = after > 0
     ? live.events.filter(e => e.eventId > after)
     : live.events.slice(-50);
-  return { events, latestId: live.latestId, error: live.error, fetchedAt: new Date().toISOString() };
+  return { events, latestId: live.latestId, error: live.error, fetchedAt: new Date().toISOString(), catalog: catalogStatus() };
 }
 
 // ---------- FX (USD -> CAD) for eBay sold prices ----------
@@ -209,9 +305,17 @@ function localLinks(query) {
     usedca: lib.usedCaSearchUrl(query, 'alberta'),
     craigslistCalgary: lib.craigslistSearchUrl('calgary', query),
     craigslistEdmonton: lib.craigslistSearchUrl('edmonton', query),
+    craigslistLethbridge: lib.craigslistSearchUrl('lethbridge', query),
+    craigslistRedDeer: lib.craigslistSearchUrl('reddeer', query),
     marketplace: lib.marketplaceSearchUrl(query),
   };
 }
+
+
+const clName = city => 'Craigslist ' + city.replace(/\b\w/g, c => c.toUpperCase()).replace('Reddeer', 'Red Deer');
+const clSources = (cities, q) => cities.map(city =>
+  sourceListings(clName(city), 1200, lib.craigslistSearchUrl(city, q),
+    h => lib.parseJsonLdListings(h, clName(city))));
 
 async function fetchLocalComps(title, query, refPrice) {
   const brand = (lib.tokens(title)[0] || query.split(' ')[0] || '').trim();
@@ -232,10 +336,7 @@ async function fetchLocalComps(title, query, refPrice) {
       h => lib.parseTownPostListings(h)),
     sourceListings('Used.ca', 1500, lib.usedCaSearchUrl(query, 'alberta'),
       h => lib.parseUsedCaListings(h)),
-    sourceListings('Craigslist Calgary', 1200, lib.craigslistSearchUrl('calgary', query),
-      h => lib.parseJsonLdListings(h, 'Craigslist Calgary')),
-    sourceListings('Craigslist Edmonton', 1200, lib.craigslistSearchUrl('edmonton', query),
-      h => lib.parseJsonLdListings(h, 'Craigslist Edmonton')),
+    ...clSources(lib.CRAIGSLIST_ALBERTA, query),
   ]));
   let scope = 'alberta';
   // 2) Alberta thin: broader brand search (match filter still requires
@@ -246,10 +347,7 @@ async function fetchLocalComps(title, query, refPrice) {
         h => lib.parseJsonLdListings(h, 'Kijiji')),
       sourceListings('TownPost', 900, lib.townpostSearchUrl(brand),
         h => lib.parseTownPostListings(h)),
-      sourceListings('Craigslist Calgary', 1200, lib.craigslistSearchUrl('calgary', brand),
-        h => lib.parseJsonLdListings(h, 'Craigslist Calgary')),
-      sourceListings('Craigslist Edmonton', 1200, lib.craigslistSearchUrl('edmonton', brand),
-        h => lib.parseJsonLdListings(h, 'Craigslist Edmonton')),
+      ...clSources(lib.CRAIGSLIST_ALBERTA, brand),
     ]));
   }
   // 3) Still thin: expand to Canada.
@@ -262,13 +360,47 @@ async function fetchLocalComps(title, query, refPrice) {
         h => lib.parseJsonLdListings(h, 'Kijiji', { locSuffix: '' })),
       sourceListings('Used.ca (Canada)', 1500, lib.usedCaSearchUrl(query, 'canada'),
         h => lib.parseUsedCaListings(h)),
+      ...clSources(lib.CRAIGSLIST_CANADA_EXTRA, query),
     ]));
     if (comps.length > before) scope = 'canada';
   }
-  return { comps, scope, status };
+  // 4) Similar-products fallback (v1.2): exact brand+item found nothing in
+  //    Alberta or Canada -> same kind of product, other brands, Alberta
+  //    first then Canada. Exact comps always win; this only runs at zero.
+  let similar = false;
+  const simQuery = lib.similarQuery(query);
+  if (comps.length === 0 && simQuery) {
+    const simAll = [];
+    const collectSimilar = results => {
+      for (const src of results) {
+        status.push({ source: src.source + ' (similar)', ok: src.ok, found: src.listings.length, error: src.error || null });
+        simAll.push(...src.listings);
+      }
+      return lib.filterSimilarComps(simAll, simQuery, refPrice, brand);
+    };
+    comps = collectSimilar(await Promise.all([
+      sourceListings('Kijiji', 900, lib.kijijiSearchUrl(simQuery, 'alberta'),
+        h => lib.parseJsonLdListings(h, 'Kijiji')),
+      sourceListings('TownPost', 900, lib.townpostSearchUrl(simQuery),
+        h => lib.parseTownPostListings(h)),
+      ...clSources(lib.CRAIGSLIST_ALBERTA, simQuery),
+    ]));
+    scope = 'alberta';
+    if (comps.length < 3) {
+      const before = comps.length;
+      comps = collectSimilar(await Promise.all([
+        sourceListings('Kijiji (Canada)', 900, lib.kijijiSearchUrl(simQuery, 'canada'),
+          h => lib.parseJsonLdListings(h, 'Kijiji', { locSuffix: '' })),
+      ]));
+      if (comps.length > before) scope = 'canada';
+    }
+    similar = comps.length > 0;
+  }
+  return { comps, scope, status, similar, similarQuery: similar ? simQuery : null };
 }
 
-// Small job queue: at most 2 local checks at once server-side.
+// Small job queue: at most 3 local checks at once server-side (v1.2; was 2).
+// Per-source pacing above still caps request rate to each classifieds site.
 const localQueue = { running: 0, waiting: [] };
 function runLocalJob(fn) {
   return new Promise((resolve, reject) => {
@@ -279,7 +411,7 @@ function runLocalJob(fn) {
       const next = localQueue.waiting.shift();
       if (next) next();
     };
-    if (localQueue.running < 2) job();
+    if (localQueue.running < 3) job();
     else if (localQueue.waiting.length < 300) localQueue.waiting.push(job);
     else reject(new Error('local check queue full'));
   });
@@ -293,10 +425,12 @@ async function getLocalResale(title, refPrice) {
   if (hit) return hit;
   if (localInFlight.has(key)) return localInFlight.get(key);
   const promise = runLocalJob(async () => {
-    const { comps, scope, status } = await fetchLocalComps(title, query, refPrice);
+    const { comps, scope, status, similar, similarQuery } = await fetchLocalComps(title, query, refPrice);
     const result = {
-      query, links, scope, sources: status,
-      note: 'Local asking prices (not confirmed sold), Alberta first, Canada if Alberta is thin.',
+      query, links, scope, sources: status, similar, similarQuery,
+      note: similar
+        ? 'SIMILAR product asking prices (not the exact item, not confirmed sold): no exact local comps found, so these are the same kind of product from other brands.'
+        : 'Local asking prices (not confirmed sold), Alberta first, Canada if Alberta is thin.',
       ...lib.summarizeComps(comps, scope),
     };
     cacheSet(key, result, 60 * 60 * 1000);
@@ -417,12 +551,15 @@ const server = http.createServer(async (req, res) => {
       return serveFile(res, 'login.html');
     }
 
+    if (p === '/api/catalog') { catalogState.lastClientAsk = Date.now(); return sendJson(res, 200, catalogStatus()); }
     if (p === '/api/config') {
+      catalogState.lastClientAsk = Date.now();
       return sendJson(res, 200, {
-        version: '1.1',
+        version: '1.2',
         ebayConfigured: !!SOLDCOMPS_API_KEY,
         passwordSet: !!APP_PASSWORD,
         categories: Object.keys(lib.CATEGORIES_CA),
+        catalog: catalogStatus(),
       });
     }
     if (p === '/api/deals') return sendJson(res, 200, await getDeals(url.searchParams));

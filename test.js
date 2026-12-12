@@ -171,4 +171,100 @@ check('v1.1 link-outs', () => {
   assert.strictEqual(lib.retailSearchUrls('drill').length, 4);
 });
 
+check('normalizeEvent keeps new/reactivated/priced types', () => {
+  for (const type of ['new', 'reactivated', 'priced']) {
+    const e = lib.normalizeEvent({
+      id: 7, event_type: type, asin: 'B012345678', title: 'T', image: null,
+      usedprice: 1000, newprice: 2000, pricedifference: 1000,
+      savingspercent: 5000, rootcat: 6205511011, created_at: '2026-12-12T14:38:13Z',
+    });
+    assert.strictEqual(e.eventType, type);
+  }
+});
+
+check('similar fallback: very similar, different brand, specs/size kept', () => {
+  assert.strictEqual(lib.similarQuery('snow joe electric snowblower 21'), 'joe electric snowblower 21'); // two-word brand: matcher needs all-but-one type tokens
+  assert.strictEqual(lib.similarQuery('foobarbrand cordless drill driver'), 'cordless drill driver');
+  assert.strictEqual(lib.similarQuery('dewalt dcd771 cordless drill 20v'), 'cordless drill 20v');
+  const listings = [
+    { title: 'Toro electric snowblower 21 inch', price: 180, source: 'Kijiji', url: 'u1' },
+    { title: 'Greenworks electric snow blower 20 inch', price: 160, source: 'TownPost', url: 'u2' },
+    { title: 'Snow Joe electric snowblower 21 inch', price: 150, source: 'Kijiji', url: 'u3' }, // same brand: out
+    { title: 'Honda gas snowblower 21 inch', price: 400, source: 'Kijiji', url: 'u4' },        // not electric: out
+    { title: 'Electric snow shovel 12 inch', price: 60, source: 'Kijiji', url: 'u5' },          // different product/size: out
+    { title: 'Electric leaf blower', price: 50, source: 'Kijiji', url: 'u6' },                  // loosely related: out
+    { title: 'Yardworks electric snowblower 13 inch', price: 90, source: 'Kijiji', url: 'u7' }, // size too far: out
+  ];
+  const comps = lib.filterSimilarComps(listings, 'joe electric snowblower 21', 300, 'snow');
+  assert.deepStrictEqual(comps.map(c => c.url).sort(), ['u1', 'u2']);
+  // nothing genuinely close -> no comps rather than stretching
+  assert.deepStrictEqual(lib.filterSimilarComps(listings.slice(3), 'joe electric snowblower 21', 300, 'snow'), []);
+});
+
+
+check('catalog merge/dedupe/update/prune', () => {
+  const cat = new Map();
+  const d = (asin, title, price, extra = {}) => ({ asin, title, usedPrice: price,
+    newPrice: price * 2, savings: price, discountPct: 50, dealScore: 10,
+    category: 'Home & Kitchen', lastChange: '2026-12-12T00:00:00Z', ...extra });
+  let r = lib.catalogMerge(cat, [d('A1', 'Shower Head A', 20), d('A2', 'Shower Head B', 30)], 1000);
+  assert.deepStrictEqual([r.added, r.updated, r.size], [2, 0, 2]);
+  r = lib.catalogMerge(cat, [d('A1', 'Shower Head A', 15)], 2000); // price update, no dupe
+  assert.deepStrictEqual([r.added, r.updated, r.size], [0, 1, 2]);
+  assert.strictEqual(cat.get('A1').usedPrice, 15);
+  assert.strictEqual(cat.get('A1').catalogFirstSeenAt, 1000);
+  // live event fields are stripped when merged
+  lib.catalogMerge(cat, [d('A3', 'Live Thing', 10, { eventType: 'new', eventId: 9 })], 2000);
+  assert.strictEqual(cat.get('A3').eventType, undefined);
+  // prune by age, then by size cap (oldest first)
+  assert.strictEqual(lib.catalogPrune(cat, 2000 + 8 * 24 * 3600 * 1000), 3);
+  lib.catalogMerge(cat, [d('B1', 'x item', 5), d('B2', 'y item', 6), d('B3', 'z item', 7)], 5000);
+  lib.catalogMerge(cat, [d('B2', 'y item', 6)], 6000);
+  lib.catalogPrune(cat, 6000, 7 * 24 * 3600 * 1000, 2);
+  assert.strictEqual(cat.size, 2);
+  assert.ok(cat.has('B2'));
+});
+
+check('catalog search: terms, exclude, categories, numeric, sort, stale', () => {
+  const cat = new Map();
+  const d = (asin, title, price, category, pct) => ({ asin, title, usedPrice: price,
+    newPrice: 100, savings: 100 - price, discountPct: pct, dealScore: price,
+    category, lastChange: '2026-12-12T00:00:00Z' });
+  lib.catalogMerge(cat, [
+    d('S1', 'Delta Shower Head', 20, 'Home & Kitchen', 80),
+    d('S2', 'Moen Shower Head Filter', 40, 'Home & Kitchen', 60),
+    d('S3', 'Delta Faucet', 10, 'Tools & Home Improvement', 90),
+    d('S4', 'Shower Head Toy', 5, 'Toys & Games', 95),
+  ], 10000);
+  const all = lib.catalogSearch(cat, { search: 'shower head', sort: '1' }, 10000);
+  assert.deepStrictEqual(all.map(x => x.asin), ['S4', 'S1', 'S2']); // discount desc
+  assert.ok(all.every(x => x.fromCatalog));
+  assert.deepStrictEqual(
+    lib.catalogSearch(cat, { search: 'shower head -filter', sort: '3' }, 10000).map(x => x.asin),
+    ['S4', 'S1']);
+  // multiple categories: only those two categories show
+  assert.deepStrictEqual(
+    lib.catalogSearch(cat, { search: 'shower head', categories: ['Home & Kitchen', 'Toys & Games'], sort: '3' }, 10000).map(x => x.asin),
+    ['S4', 'S1', 'S2']);
+  assert.deepStrictEqual(
+    lib.catalogSearch(cat, { search: 'shower head', categories: ['Home & Kitchen'], sort: '3' }, 10000).map(x => x.asin),
+    ['S1', 'S2']);
+  assert.deepStrictEqual(
+    lib.catalogSearch(cat, { search: 'shower head', minSavings: 70, maxUsed: 25, sort: '3' }, 10000).map(x => x.asin),
+    ['S4', 'S1']);
+  // stale entries are not served as current
+  assert.strictEqual(lib.catalogSearch(cat, { search: 'shower' }, 10000 + 8 * 24 * 3600 * 1000).length, 0);
+});
+
+check('mergeDealLists: fresh wins, catalog fills beyond the page', () => {
+  const fresh = [{ asin: 'F1', title: 'Shower Head Fresh', usedPrice: 50, discountPct: 50, dealScore: 5, savings: 50, lastChange: '2026-12-12T01:00:00Z' }];
+  const catMatches = [
+    { asin: 'F1', title: 'Shower Head Stale Copy', usedPrice: 99, discountPct: 10, dealScore: 5, savings: 10, fromCatalog: true, lastChange: '2026-12-11T01:00:00Z' },
+    { asin: 'C1', title: 'Shower Head Catalog Only', usedPrice: 20, discountPct: 80, dealScore: 5, savings: 80, fromCatalog: true, lastChange: '2026-12-12T02:00:00Z' },
+  ];
+  const merged = lib.mergeDealLists(fresh, catMatches, '4', 300);
+  assert.deepStrictEqual(merged.map(x => x.asin), ['C1', 'F1']); // recent sort
+  assert.strictEqual(merged.find(x => x.asin === 'F1').usedPrice, 50); // fresh wins
+});
+
 console.log(`\nAll ${passed} tests passed.`);

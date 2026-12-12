@@ -6,14 +6,16 @@
 <meta name="robots" content="noindex, nofollow">
 <title>Deal Sniper — Canada Warehouse</title>
 <link rel="stylesheet" href="/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('dealSniperTheme')==='day'?'day':'night';}catch(e){}</script>
 </head>
 <body>
 <header>
-  <h1>🎯 Deal Sniper <span class="sub">v1.1 · Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
+  <h1>🎯 Deal Sniper <span class="sub">v1.2 · Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
   <div id="status">
     <span id="liveDot" class="dot off" title="Live feed"></span>
     <span id="statusText">loading…</span>
     <span id="alertBadge" class="badge hidden">0</span>
+    <button id="themeToggle" title="Switch day / night mode">☀ Day</button>
   </div>
 </header>
 
@@ -22,10 +24,10 @@
 <section id="controls">
   <div class="row">
     <input id="search" type="search" placeholder="Search deals (e.g. dewalt, lego, -refurbished)" autocomplete="off">
-    <select id="category"><option value="">All categories</option></select>
+    <span id="categoryWrap" class="small"><button id="categoryAll" type="button">All categories</button> <span id="categoryChecks"></span></span>
     <select id="sort" title="Sort order">
       <option value="0">Sort: Deal rating</option>
-      <option value="4">Sort: Most recent change</option>
+      <option value="4" selected>Sort: Most recent change</option>
       <option value="1">Sort: Discount %</option>
       <option value="2">Sort: $ savings</option>
       <option value="3">Sort: Price low → high</option>
@@ -44,6 +46,14 @@
     <label><input id="onlyWatch" type="checkbox"> Only watchlist hits</label>
   </div>
   <div class="row small">
+    <span>Live event types:</span>
+    <label><input type="checkbox" class="eventType" value="new" checked> New</label>
+    <label><input type="checkbox" class="eventType" value="reactivated" checked> Reactivated</label>
+    <label><input type="checkbox" class="eventType" value="price_change" checked> Price drop</label>
+    <label><input type="checkbox" class="eventType" value="priced" checked> Newly priced</label>
+    <span class="muted">(applies to Live hits; main list deals have no event type)</span>
+  </div>
+  <div class="row small">
     <select id="presetSelect"><option value="">Saved presets…</option></select>
     <button id="presetSave">Save preset</button>
     <button id="presetDelete">Delete preset</button>
@@ -53,14 +63,15 @@
     <label><input id="soundOn" type="checkbox"> Sound</label>
     <label>Volume <input id="volume" type="range" min="0" max="100" value="16"></label>
     <button id="testBeep">Test beep</button>
+    <label><input id="notifyToggle" type="checkbox" checked> Pop-up notifications</label>
     <button id="notifyBtn">Enable browser notifications</button>
     <button id="testNotify">Test notification</button>
     <button id="bulkResale">Check eBay sold for visible deals</button>
   </div>
   <div class="row small muted">
-    <span id="resultInfo"></span>
+    <span id="resultInfo"></span> <span id="catalogInfo"></span> <span id="localProgress"></span>
     <span class="spacer"></span>
-    <span>Filters apply automatically as you type · Deals via DealForager Canada feed · Local resale auto-checks Kijiji + TownPost + Used.ca + Craigslist (Alberta first) · eBay sold via SoldComps.io, click to check</span>
+    <span>Filters apply automatically as you type and re-pull fresh matching deals · Deals via DealForager Canada feed · Local resale auto-checks Kijiji + TownPost + Used.ca + Craigslist (Alberta first) · eBay sold via SoldComps.io, click to check</span>
   </div>
 </section>
 
@@ -71,7 +82,8 @@
 </section>
 
 <main id="grid" class="grid"></main>
-<div class="center"><button id="loadMore" class="hidden">Load more deals</button></div>
+<div id="scrollSentinel"></div>
+<div class="center"><button id="loadMore" class="hidden">Show more deals</button></div>
 <p id="emptyMsg" class="center muted hidden">No deals match. Loosen the filters or clear the blocklist.</p>
 
 <footer class="muted">

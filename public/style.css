@@ -76,3 +76,63 @@ footer { padding: 1rem; font-size: .8rem; }
 input[type=range] { width: 7rem; padding: 0; }
 .tipBody { width: 300px; max-width: 86vw; }
 .tipBody td a { color: #6cb2f5; }
+
+/* v1.2 day mode (night theme above is unchanged) */
+html[data-theme="day"] body { background: #f2f5f8; color: #16212c; }
+html[data-theme="day"] header { background: #ffffff; border-bottom-color: #cfd9e2; }
+html[data-theme="day"] h1 .sub, html[data-theme="day"] #status { color: #52687c; }
+html[data-theme="day"] #controls { background: #e9eff4; border-bottom-color: #cfd9e2; }
+html[data-theme="day"] .row label { color: #2c3e4f; }
+html[data-theme="day"] .muted { color: #5d7285; }
+html[data-theme="day"] input, html[data-theme="day"] select, html[data-theme="day"] button { background: #ffffff; color: #16212c; border-color: #aebfce; }
+html[data-theme="day"] button:hover { background: #e3ebf2; }
+html[data-theme="day"] .card { background: #ffffff; border-color: #cfd9e2; }
+html[data-theme="day"] .card .cat, html[data-theme="day"] .when, html[data-theme="day"] .newp { color: #5d7285; }
+html[data-theme="day"] .card .title a { color: #16212c; }
+html[data-theme="day"] .used { color: #9a6700; }
+html[data-theme="day"] .save, html[data-theme="day"] .profit.pos { color: #177245; }
+html[data-theme="day"] .resaleBox { background: #f6f9fb; border-color: #cfd9e2; }
+html[data-theme="day"] .resaleBox .label, html[data-theme="day"] .resaleBox .small { color: #52687c; }
+html[data-theme="day"] .resaleBox a, html[data-theme="day"] .tipBody td a { color: #145da0; }
+html[data-theme="day"] .notx2 { background: #d7e1ea; color: #2c3e4f; }
+html[data-theme="day"] .tip { border-bottom-color: #5d7285; }
+html[data-theme="day"] .tip .tipBody { background: #ffffff; border-color: #aebfce; color: #16212c; box-shadow: 0 8px 24px rgba(20,40,60,.25); }
+html[data-theme="day"] .tipBody td { color: #3d5266; }
+html[data-theme="day"] .tipBody td:last-child { color: #16212c; }
+html[data-theme="day"] .liveSummary { color: #0f5132; background: #e2f3e8; border-color: #7fc79b; }
+html[data-theme="day"] .checking { color: #9a6700; }
+html[data-theme="day"] .warn { background: #fff1d6; color: #6b4a00; }
+html[data-theme="day"] .login { background: #ffffff; border-color: #cfd9e2; }
+.similarTag { background: #b58900; color: #14100a; font-weight: 900; border-radius: 4px; padding: .05rem .35rem; font-size: .72rem; text-transform: uppercase; }
+html[data-theme="day"] .similarTag { background: #8a6400; color: #fff8e1; }
+
+/* v1.2 compact view: 4-5 cards/row desktop, multiple rows per screen */
+#controls { padding: .45rem .7rem; gap: .35rem; }
+header { padding: .45rem .8rem; }
+.grid { grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: .5rem; padding: .6rem; }
+#liveHits.grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.card { padding: .45rem .5rem; gap: .3rem; border-radius: 8px; }
+.card .top { gap: .45rem; }
+.card img.thumb { width: 54px; height: 54px; }
+.card .cat { font-size: .64rem; }
+.card .title { font-size: .82rem; line-height: 1.22; -webkit-line-clamp: 2; }
+.when { font-size: .68rem; }
+.prices { gap: .35rem; }
+.used { font-size: 1.05rem; }
+.newp, .save { font-size: .76rem; }
+.off { font-size: .72rem; }
+.resaleRow { gap: .35rem; }
+.resaleBox { padding: .32rem .4rem; min-height: 0; border-radius: 6px; }
+.resaleBox .label { font-size: .62rem; }
+.resaleBox .big { font-size: .98rem; }
+.resaleBox .small { font-size: .69rem; line-height: 1.25; }
+.resaleBox a { font-size: .72rem; }
+.profit { font-size: .74rem; }
+.liveSummary { font-size: .78rem; padding: .25rem .4rem; }
+.checkBtn { padding: .28rem .4rem; font-size: .8rem; }
+.srcToggle { padding: .12rem .45rem; font-size: .72rem; border-radius: 999px; }
+.srcLinks { gap: .35rem; margin-top: .3rem; }
+.srcLinks a { font-size: .72rem; }
+h2 { margin: .6rem .7rem .2rem; font-size: .92rem; }
+@media (max-width: 820px) { .grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } }
+@media (max-width: 560px) { .grid, #liveHits.grid { grid-template-columns: 1fr; padding: .5rem; } }
