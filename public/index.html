@@ -9,7 +9,7 @@
 </head>
 <body>
 <header>
-  <h1>🎯 Deal Sniper <span class="sub">Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
+  <h1>🎯 Deal Sniper <span class="sub">v1.1 · Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
   <div id="status">
     <span id="liveDot" class="dot off" title="Live feed"></span>
     <span id="statusText">loading…</span>
@@ -30,14 +30,15 @@
       <option value="2">Sort: $ savings</option>
       <option value="3">Sort: Price low → high</option>
       <option value="price-desc">Sort: Price high → low</option>
-      <option value="margin">Sort: Margin vs resale (checked deals)</option>
+      <option value="profit">Sort: Resale profit $ (local avg − price)</option>
+      <option value="margin">Sort: Margin vs resale (multiple)</option>
     </select>
-    <button id="applyBtn" class="primary">Search</button>
   </div>
   <div class="row small">
     <label>Min discount % <input id="minSavings" type="number" min="0" max="99" placeholder="0"></label>
     <label>Min $ savings <input id="minDifference" type="number" min="0" placeholder="0"></label>
     <label>Price $ <input id="minUsed" type="number" min="0" placeholder="min"> – <input id="maxUsed" type="number" min="0" placeholder="max"></label>
+    <label>Local profit $ <input id="minProfit" type="number" placeholder="min"> – <input id="maxProfit" type="number" placeholder="max"></label>
     <label class="grow">Watch keywords <input id="watchlist" type="text" placeholder="comma, separated"></label>
     <label class="grow">Block keywords <input id="blocklist" type="text" placeholder="comma, separated"></label>
     <label><input id="onlyWatch" type="checkbox"> Only watchlist hits</label>
@@ -48,14 +49,18 @@
     <button id="presetDelete">Delete preset</button>
     <span class="spacer"></span>
     <label><input id="alertsOn" type="checkbox" checked> Alerts for new matches</label>
+    <label>Alert only if local profit at least $ <input id="alertMinProfit" type="number" placeholder="any"></label>
     <label><input id="soundOn" type="checkbox"> Sound</label>
+    <label>Volume <input id="volume" type="range" min="0" max="100" value="16"></label>
+    <button id="testBeep">Test beep</button>
     <button id="notifyBtn">Enable browser notifications</button>
-    <button id="bulkResale">Check resale for visible deals</button>
+    <button id="testNotify">Test notification</button>
+    <button id="bulkResale">Check eBay sold for visible deals</button>
   </div>
   <div class="row small muted">
     <span id="resultInfo"></span>
     <span class="spacer"></span>
-    <span>Deals via DealForager Canada feed · eBay sold via SoldComps.io (when key set) · Local = Kijiji Red Deer asking prices</span>
+    <span>Filters apply automatically as you type · Deals via DealForager Canada feed · Local resale auto-checks Kijiji + TownPost + Used.ca + Craigslist (Alberta first) · eBay sold via SoldComps.io, click to check</span>
   </div>
 </section>
 
@@ -72,7 +77,7 @@
 <footer class="muted">
   Personal tool. Prices can change or sell out on Amazon.ca — always confirm there before buying.
   eBay numbers are plain sold prices (fees/shipping ignored, per your rule), converted USD→CAD at the daily rate shown on hover.
-  Local numbers are asking prices, not confirmed sales.
+  Local numbers are asking prices averaged from at least 3 listings where available (Alberta first, Canada if Alberta is thin), not confirmed sales. Hover/tap a local price for the listings behind it, the retail ceiling links, and Poshmark sold prices.
 </footer>
 
 <script src="/app.js"></script>

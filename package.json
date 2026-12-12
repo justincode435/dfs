@@ -1,1 +1,13 @@
-{"description":"Personal Canadian Amazon Warehouse deal sniper (DealForager Canada feed + eBay sold + local asking comparison)","engines":{"node":">=18"},"name":"deal-sniper","private":true,"scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}
+{
+  "description": "Personal Canadian Amazon Warehouse deal sniper v1.1 (DealForager Canada feed + automatic local resale + eBay sold)",
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "deal-sniper",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "version": "1.1.0"
+}

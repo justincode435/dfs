@@ -220,13 +220,234 @@ function ebaySoldSearchUrl(query) {
   return 'https://www.ebay.ca/sch/i.html?_nkw=' + encodeURIComponent(query) +
     '&LH_Sold=1&LH_Complete=1&_sop=13';
 }
-function kijijiSearchUrl(query) {
+function kijijiSearchUrl(query, scope = 'alberta') {
   const slug = query.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  // Red Deer buy & sell: category c10, location l1700136
-  return `https://www.kijiji.ca/b-buy-sell/red-deer/${slug}/k0c10l1700136`;
+  // Buy & sell category c10. Alberta location l9003; Canada-wide l0.
+  return scope === 'canada'
+    ? `https://www.kijiji.ca/b-buy-sell/canada/${slug}/k0c10l0`
+    : `https://www.kijiji.ca/b-buy-sell/alberta/${slug}/k0c10l9003`;
 }
 function marketplaceSearchUrl(query) {
   return 'https://www.facebook.com/marketplace/search/?query=' + encodeURIComponent(query);
+}
+
+// ---------- v1.1: local comp matching ----------
+
+// Placeholder / "make me an offer" asking prices Justin wants excluded:
+// $1, repeated digits (111, 1111, 9999), ascending runs (123, 1234, 12345),
+// and prices suspiciously cheap next to the item's reference price.
+function isJunkPrice(price, refPrice) {
+  if (typeof price !== 'number' || !isFinite(price) || price <= 2) return true;
+  const whole = Math.round(price);
+  if (Math.abs(price - whole) < 0.005 && whole >= 100) {
+    const s = String(whole);
+    if (/^(\d)\1+$/.test(s)) return true;               // 111, 9999, 2222…
+    if ('0123456789'.includes(s) && s.length >= 3) return true; // 123, 1234, 12345
+    if (/^1234(5|0)?$/.test(s)) return true;
+  }
+  if (typeof refPrice === 'number' && refPrice > 40 && price < refPrice * 0.04) return true;
+  return false;
+}
+
+const STOP = new Set(['with', 'for', 'and', 'the', 'inch', 'inches', 'pack', 'set',
+  'new', 'version', 'compatible', 'replacement', 'upgraded', 'premium', 'professional',
+  'kit', 'combo', 'plus', 'pro', 'max', 'ultra', 'series', 'edition', 'model']);
+function tokens(str) {
+  return String(str || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ')
+    .filter(t => t.length >= 2 && !STOP.has(t));
+}
+// A listing counts as a comp when it shares the brand (first query token)
+// plus at least one more meaningful token, or shares a model-like token
+// (letters+digits, e.g. dcd771) plus one more token.
+function matchScore(queryTokens, listingTitle) {
+  const lt = new Set(tokens(listingTitle));
+  let score = 0;
+  for (const t of queryTokens) if (lt.has(t)) score++;
+  const brandHit = queryTokens.length && lt.has(queryTokens[0]);
+  const modelHit = queryTokens.some(t => /[a-z]/.test(t) && /\d/.test(t) && lt.has(t));
+  const ok = score >= 2 && (brandHit || modelHit);
+  return { score, ok };
+}
+
+function dedupeListings(listings) {
+  const seen = new Set();
+  const out = [];
+  for (const l of listings) {
+    const key = tokens(l.title).join(' ') + '|' + Math.round(l.price || 0);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(l);
+  }
+  return out;
+}
+
+// Raw listings from all sources -> clean comps: junk prices out, weak
+// matches out, duplicates out, wild outliers trimmed against the median.
+function filterComps(listings, query, refPrice) {
+  const qt = tokens(query);
+  let comps = (listings || [])
+    .filter(l => l && typeof l.price === 'number' && !isJunkPrice(l.price, refPrice))
+    // Used asking well above the new price is a different item / fantasy.
+    .filter(l => !(typeof refPrice === 'number' && refPrice > 0 && l.price > refPrice * 1.25))
+    .map(l => ({ ...l, _score: matchScore(qt, l.title) }))
+    .filter(l => l._score.ok)
+    .sort((a, b) => b._score.score - a._score.score);
+  comps = dedupeListings(comps);
+  if (comps.length >= 4) {
+    const med = median(comps.map(c => c.price));
+    if (med) comps = comps.filter(c => c.price >= med * 0.25 && c.price <= med * 3);
+  }
+  return comps.slice(0, 12).map(({ _score, ...rest }) => rest);
+}
+
+function summarizeComps(comps, scope) {
+  const prices = comps.map(c => c.price);
+  return {
+    scope, // 'alberta' | 'canada'
+    count: comps.length,
+    avgAsking: average(prices),
+    medianAsking: median(prices),
+    lowAsking: prices.length ? Math.min(...prices) : null,
+    highAsking: prices.length ? Math.max(...prices) : null,
+    lowConfidence: comps.length < 3,
+    items: comps.slice(0, 10),
+  };
+}
+
+// ---------- v1.1: source parsers (all asking prices unless noted) ----------
+
+function decodeHtml(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+function cityFromKijijiUrl(url, suffix = ', AB') {
+  const m = String(url || '').match(/kijiji\.ca\/v-[^/]+\/([^/]+)\//);
+  return m ? m[1].replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) + suffix : null;
+}
+// Generic JSON-LD ItemList parser (Kijiji + Craigslist share this shape).
+function parseJsonLdListings(html, source, opts = {}) {
+  if (!html) return [];
+  const blocks = html.match(/<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g) || [];
+  const out = [];
+  for (const block of blocks) {
+    const inner = block.replace(/<script[^>]*>/, '').replace(/<\/script>/, '');
+    let json;
+    try { json = JSON.parse(inner); } catch { continue; }
+    const elements = json && Array.isArray(json.itemListElement) ? json.itemListElement : [];
+    for (const el of elements) {
+      const item = el && el.item ? el.item : el;
+      if (!item || !item.name) continue;
+      const offers = Array.isArray(item.offers) ? item.offers[0] : item.offers;
+      const price = offers && offers.price != null ? parseFloat(offers.price) : null;
+      const addr = offers && offers.availableAtOrFrom && offers.availableAtOrFrom.address;
+      out.push({
+        title: decodeHtml(item.name),
+        price: isFinite(price) ? price : null,
+        url: item.url || null,
+        source,
+        location: (addr && addr.addressLocality)
+          ? `${addr.addressLocality}, ${addr.addressRegion || 'AB'}`
+          : (source === 'Kijiji' ? cityFromKijijiUrl(item.url, opts.locSuffix ?? ', AB') : null),
+      });
+    }
+  }
+  // Craigslist JSON-LD omits listing URLs; pair with /view/d/ anchors in order.
+  if (source && source.startsWith('Craigslist')) {
+    const links = [...String(html).matchAll(/href="(https:\/\/www\.craigslist\.org\/view\/d\/[^"]+)"/g)]
+      .map(m => m[1]);
+    out.forEach((l, i) => { if (!l.url && links[i]) l.url = links[i]; });
+  }
+  return out;
+}
+
+// TownPost buy & sell cards (Alberta): /marketplace/<town>/<cat>/<slug>/<id>
+function parseTownPostListings(html) {
+  if (!html) return [];
+  const out = [];
+  const cardRe = /href="(\/marketplace\/[^"]+)"[\s\S]{0,1200}?data-testid="ad-title">([^<]+)<[\s\S]{0,600}?data-testid="town-name"[^>]*>([^<]+)</g;
+  let m;
+  while ((m = cardRe.exec(html)) !== null) {
+    const chunk = m[0];
+    const priceM = chunk.match(/title="\$([\d,]+(?:\.\d{1,2})?)"/) || chunk.match(/>\$([\d,]+(?:\.\d{1,2})?)</);
+    out.push({
+      title: decodeHtml(m[2]),
+      price: priceM ? parseFloat(priceM[1].replace(/,/g, '')) : null,
+      url: 'https://townpost.ca' + m[1],
+      source: 'TownPost',
+      location: decodeHtml(m[3]) || null,
+    });
+  }
+  return dedupeListings(out.filter(l => l.title));
+}
+
+// Used.ca: best-effort. The site sits behind Cloudflare from many IPs, so
+// this often gets a challenge page and simply contributes nothing.
+function parseUsedCaListings(html) {
+  const ld = parseJsonLdListings(html, 'Used.ca');
+  if (ld.length) return ld;
+  if (!html || /just a moment/i.test(html.slice(0, 2000))) return [];
+  const out = [];
+  const re = /href="(https?:\/\/(?:www\.)?used\.ca\/[^"]*\/\d+[^"]*)"[^>]*>([^<]{4,120})<[\s\S]{0,800}?\$([\d,]+(?:\.\d{2})?)/g;
+  let m;
+  while ((m = re.exec(html)) !== null && out.length < 30) {
+    out.push({
+      title: decodeHtml(m[2]), price: parseFloat(m[3].replace(/,/g, '')),
+      url: m[1], source: 'Used.ca', location: null,
+    });
+  }
+  return out;
+}
+
+// Poshmark Canada sold-filtered search tiles (hover-only reality check).
+function parsePoshmarkSold(html) {
+  if (!html) return [];
+  const out = [];
+  const re = /href="(\/listing\/[^"]+)"[\s\S]{0,4000}?tile-grid-redesign__title">\s*([^<]+?)\s*<\/span>[\s\S]{0,1200}?tile-grid-redesign__price-current">\s*C\$([\d,]+)/g;
+  let m;
+  while ((m = re.exec(html)) !== null && out.length < 24) {
+    out.push({
+      title: decodeHtml(m[2]),
+      price: parseFloat(m[3].replace(/,/g, '')),
+      url: 'https://poshmark.ca' + m[1].split('"')[0],
+      source: 'Poshmark sold',
+      location: 'Canada (shipped)',
+    });
+  }
+  return dedupeListings(out);
+}
+
+// Retail new-price attempt from JSON-LD product data (Princess Auto today;
+// Canadian Tire / Home Depot / Walmart.ca block scrapers — link-outs only).
+function parseRetailListings(html, source) {
+  return parseJsonLdListings(html, source)
+    .filter(l => typeof l.price === 'number' && l.price > 0);
+}
+
+function townpostSearchUrl(query) {
+  return 'https://townpost.ca/buysell?query=' + encodeURIComponent(query);
+}
+function usedCaSearchUrl(query, scope = 'alberta') {
+  const base = 'https://www.used.ca/bc/all-categories/search?search_type=advanced';
+  return scope === 'canada'
+    ? `${base}&keywords=${encodeURIComponent(query)}`
+    : `${base}&filter_province=alberta&keywords=${encodeURIComponent(query)}`;
+}
+function craigslistSearchUrl(city, query) {
+  return `https://${city}.craigslist.org/search/sss?query=${encodeURIComponent(query)}`;
+}
+function poshmarkSoldUrl(query) {
+  return 'https://poshmark.ca/search?query=' + encodeURIComponent(query) + '&availability=sold_out';
+}
+function retailSearchUrls(query) {
+  const q = encodeURIComponent(query);
+  return [
+    { name: 'Canadian Tire', url: `https://www.canadiantire.ca/en/search-results.html?q=${q}` },
+    { name: 'Home Depot', url: `https://www.homedepot.ca/search?q=${q}` },
+    { name: 'Walmart.ca', url: `https://www.walmart.ca/search?q=${q}` },
+    { name: 'Princess Auto', url: `https://www.princessauto.com/en/search?Ntt=${q}` },
+  ];
 }
 
 module.exports = {
@@ -234,4 +455,9 @@ module.exports = {
   average, median, isDoubleMoney, marginRatio, resaleQuery,
   summarizeEbaySold, parseKijijiListings, summarizeLocal,
   ebaySoldSearchUrl, kijijiSearchUrl, marketplaceSearchUrl,
+  isJunkPrice, tokens, matchScore, dedupeListings, filterComps, summarizeComps,
+  decodeHtml, parseJsonLdListings, parseTownPostListings, parseUsedCaListings,
+  parsePoshmarkSold, parseRetailListings,
+  townpostSearchUrl, usedCaSearchUrl, craigslistSearchUrl, poshmarkSoldUrl,
+  retailSearchUrls,
 };

@@ -67,3 +67,12 @@ footer { padding: 1rem; font-size: .8rem; }
   .grid { grid-template-columns: 1fr; padding: .6rem; }
   h1 .sub { display: none; }
 }
+.profit { font-size: .8rem; font-weight: 700; }
+.profit.pos { color: #35d07f; }
+.profit.neg { color: #e5484d; }
+.checking { color: #ffd166; }
+.srcLinks { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .25rem; }
+.liveSummary { font-size: .85rem; font-weight: 600; color: #dff5e8; background: #14261b; border: 1px solid #1f6f43; border-radius: 6px; padding: .35rem .5rem; }
+input[type=range] { width: 7rem; padding: 0; }
+.tipBody { width: 300px; max-width: 86vw; }
+.tipBody td a { color: #6cb2f5; }

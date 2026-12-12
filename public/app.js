@@ -2,16 +2,30 @@
 const $ = id => document.getElementById(id);
 const money = v => v == null ? '—' : '$' + Number(v).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 const state = {
   deals: [],          // all loaded deals (grid)
-  resale: new Map(),  // asin -> {ebay, local}
+  liveDeals: [],
+  resale: new Map(),  // asin -> {ebay, local, localStatus, extra}
   lastEventId: 0,
   liveSeen: new Set(),
   alertCount: 0,
   firstLivePoll: true,
   config: {},
 };
+function resaleOf(asin) {
+  if (!state.resale.has(asin)) state.resale.set(asin, {});
+  return state.resale.get(asin);
+}
+function localAvg(deal) {
+  const r = state.resale.get(deal.asin);
+  return r && r.local && r.local.avgAsking != null ? r.local.avgAsking : null;
+}
+function localProfit(deal) {
+  const avg = localAvg(deal);
+  return avg != null && deal.usedPrice != null ? avg - deal.usedPrice : null;
+}
 
 function filters() {
   return {
@@ -22,9 +36,12 @@ function filters() {
     minDifference: $('minDifference').value,
     minUsed: $('minUsed').value,
     maxUsed: $('maxUsed').value,
+    minProfit: $('minProfit').value,
+    maxProfit: $('maxProfit').value,
     watchlist: $('watchlist').value,
     blocklist: $('blocklist').value,
     onlyWatch: $('onlyWatch').checked,
+    alertMinProfit: $('alertMinProfit').value,
   };
 }
 function keywords(str) {
@@ -40,6 +57,17 @@ function matchesClientFilters(deal, f) {
   if (f.minDifference && (deal.savings ?? 0) < Number(f.minDifference)) return false;
   if (f.minUsed && (deal.usedPrice ?? 0) < Number(f.minUsed)) return false;
   if (f.maxUsed && (deal.usedPrice ?? Infinity) > Number(f.maxUsed)) return false;
+  // Local profit range: unchecked deals stay visible while checking so the
+  // feed doesn't empty; once checked, out-of-range (or no comps) hides.
+  if (f.minProfit !== '' || f.maxProfit !== '') {
+    const r = state.resale.get(deal.asin);
+    if (r && r.localStatus === 'done') {
+      const profit = localProfit(deal);
+      if (profit == null) return false;
+      if (f.minProfit !== '' && profit < Number(f.minProfit)) return false;
+      if (f.maxProfit !== '' && profit > Number(f.maxProfit)) return false;
+    }
+  }
   return true;
 }
 function isWatchHit(deal, f) {
@@ -59,7 +87,7 @@ function serverParams(f, cursor) {
   const p = new URLSearchParams();
   if (f.search) p.set('search', f.search);
   // DealForager sorts: 0 rating, 1 discount%, 2 $diff, 3 price low, 4 recent.
-  // price-desc and margin are done client-side on top of rating order.
+  // price-desc, profit and margin are done client-side on top of rating order.
   p.set('sort', ['0', '1', '2', '3', '4'].includes(f.sort) ? f.sort : '0');
   if (f.minSavings) p.set('minSavings', f.minSavings);
   if (f.minDifference) p.set('minDifference', f.minDifference);
@@ -80,6 +108,8 @@ async function loadDeals(append = false) {
     $('loadMore').classList.toggle('hidden', data.deals.length < 20);
     $('statusText').textContent = 'updated ' + new Date(data.fetchedAt).toLocaleTimeString();
     render();
+    queueLocalChecks(visibleDeals());
+    queueLocalChecks(state.deals);
   } catch (err) {
     $('statusText').textContent = 'deal feed error: ' + err.message;
   }
@@ -89,11 +119,14 @@ function visibleDeals() {
   const f = filters();
   let list = state.deals.filter(d => matchesClientFilters(d, f));
   if (f.sort === 'price-desc') list = list.slice().sort((a, b) => (b.usedPrice ?? 0) - (a.usedPrice ?? 0));
+  if (f.sort === 'profit') {
+    list = list.slice().sort((a, b) => (localProfit(b) ?? -Infinity) - (localProfit(a) ?? -Infinity));
+  }
   if (f.sort === 'margin') {
     const ratio = d => {
       const r = state.resale.get(d.asin);
       if (!r || !d.usedPrice) return -1;
-      const vals = [r.ebay && r.ebay.lastSoldCad, r.local && r.local.medianAsking].filter(v => v != null);
+      const vals = [r.ebay && r.ebay.lastSoldCad, localAvg(d)].filter(v => v != null);
       return vals.length ? Math.max(...vals) / d.usedPrice : -1;
     };
     list = list.slice().sort((a, b) => ratio(b) - ratio(a));
@@ -110,7 +143,7 @@ function x2Badge(buy, resale) {
 }
 
 function ebayBox(deal, ebay) {
-  if (!ebay) return `<div class="resaleBox"><div class="label"><span>eBay last sold</span></div><div class="small">Not checked yet</div></div>`;
+  if (!ebay) return `<div class="resaleBox"><div class="label"><span>eBay last sold</span></div><div class="small">Click “Check eBay sold” — manual on purpose, to save your free monthly checks.</div></div>`;
   if (!ebay.configured) {
     return `<div class="resaleBox"><div class="label"><span>eBay last sold</span></div>
       <div class="small">No sold-data key set yet.</div>
@@ -146,25 +179,46 @@ function ebayBox(deal, ebay) {
   </div>`;
 }
 
-function localBox(deal, local) {
-  if (!local) return `<div class="resaleBox"><div class="label"><span>Local resale</span></div><div class="small">Not checked yet</div></div>`;
-  const links = `<a href="${esc(local.links.kijiji)}" target="_blank" rel="noopener">Kijiji ↗</a> · <a href="${esc(local.links.marketplace)}" target="_blank" rel="noopener">Marketplace ↗</a>`;
-  if (local.error || !local.count) {
-    return `<div class="resaleBox"><div class="label"><span>Local resale</span></div>
-      <div class="small">${esc(local.error || `No Kijiji Red Deer listings for “${local.query}”.`)}</div>${links}</div>`;
+function localLinksHtml(local) {
+  if (!local || !local.links) return '';
+  const L = local.links;
+  return `<div class="srcLinks">
+    <a href="${esc(L.kijiji)}" target="_blank" rel="noopener">Kijiji ↗</a>
+    <a href="${esc(L.townpost)}" target="_blank" rel="noopener">TownPost ↗</a>
+    <a href="${esc(L.usedca)}" target="_blank" rel="noopener">Used.ca ↗</a>
+    <a href="${esc(L.craigslistCalgary)}" target="_blank" rel="noopener">Craigslist Calgary ↗</a>
+    <a href="${esc(L.craigslistEdmonton)}" target="_blank" rel="noopener">Craigslist Edmonton ↗</a>
+    <a href="${esc(L.marketplace)}" target="_blank" rel="noopener">Marketplace ↗</a>
+  </div>`;
+}
+
+function localBox(deal, r) {
+  const local = r && r.local;
+  if (!r || r.localStatus === 'queued' || r.localStatus === 'checking') {
+    return `<div class="resaleBox"><div class="label"><span>Local resale (auto)</span></div>
+      <div class="small checking">Checking local listings…</div></div>`;
   }
+  if (!local || local.error || !local.count) {
+    return `<div class="resaleBox"><div class="label"><span>Local resale (auto)</span></div>
+      <div class="small">${esc((local && local.error) || `No reliable local listings for “${local ? local.query : ''}” in Alberta or Canada.`)}</div>
+      ${localLinksHtml(local)}</div>`;
+  }
+  const profit = localProfit(deal);
+  const scopeLabel = local.scope === 'canada' ? 'Canada-wide (Alberta was thin)' : 'Alberta';
   const rows = local.items.map(i =>
-    `<tr><td>${esc(i.title.slice(0, 42))}</td><td>${money(i.price)}</td></tr>`).join('');
-  const tip = `<span class="tip" tabindex="0">${money(local.medianAsking)}
-    <span class="tipBody"><strong>Kijiji Red Deer asking prices</strong> for “${esc(local.query)}”
+    `<tr><td>${i.url ? `<a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.title.slice(0, 40))}</a>` : esc(i.title.slice(0, 40))}<br><span class="small">${esc(i.source)}${i.location ? ' · ' + esc(i.location) : ''}</span></td><td>${money(i.price)}</td></tr>`).join('');
+  const tip = `<span class="tip" tabindex="0" data-extra="${esc(deal.asin)}">${money(local.avgAsking)}
+    <span class="tipBody"><strong>Local asking prices</strong> for “${esc(local.query)}” (${scopeLabel})
       <table>${rows}</table>
-      <span class="small">Asking prices, not confirmed sold prices — local sales often close below asking.</span>
+      <span class="small">Average of ${local.count} comparable listing${local.count === 1 ? '' : 's'}${local.lowConfidence ? ' — low confidence, fewer than 3 found' : ''}. Asking prices, not confirmed sold; local sales often close below asking. Junk/placeholder prices excluded.</span>
+      <span class="extraInfo" data-extra-info="${esc(deal.asin)}"><span class="small">Hover/tap loads retail ceiling + Poshmark sold…</span></span>
     </span></span>`;
   return `<div class="resaleBox">
-    <div class="label"><span>Local asking (Kijiji)</span>${x2Badge(deal.usedPrice, local.medianAsking)}</div>
+    <div class="label"><span>Local asking avg · ${scopeLabel === 'Alberta' ? 'AB' : 'Canada'}</span>${x2Badge(deal.usedPrice, local.avgAsking)}</div>
     <div class="big">${tip}</div>
-    <div class="small">median of ${local.count} listing${local.count === 1 ? '' : 's'} · ${money(local.lowAsking)}–${money(local.highAsking)} · asking, not sold</div>
-    ${links}
+    <div class="small">avg of ${local.count} · ${money(local.lowAsking)}–${money(local.highAsking)}${local.lowConfidence ? ' · ⚠ low confidence' : ''} · asking, not sold</div>
+    ${profit != null ? `<div class="profit ${profit >= 0 ? 'pos' : 'neg'}">est. local profit ${money(profit)}</div>` : ''}
+    ${localLinksHtml(local)}
   </div>`;
 }
 
@@ -173,6 +227,14 @@ function cardHtml(deal) {
   const when = deal.eventAt || deal.lastChange;
   const tag = deal.eventType
     ? `<span class="eventTag ${esc(deal.eventType)}">${deal.eventType === 'price_change' ? 'price drop' : deal.eventType === 'priced' ? 'newly priced' : esc(deal.eventType)}</span>` : '';
+  const avg = localAvg(deal);
+  const profit = localProfit(deal);
+  const liveSummary = deal.eventType
+    ? `<div class="liveSummary">${money(deal.usedPrice)} Warehouse${deal.discountPct != null ? ` · ${deal.discountPct}% off on Amazon` : ''} · ${
+        avg != null
+          ? `local resale avg ${money(avg)}${profit != null ? ` · est. profit ${money(profit)}${deal.usedPrice ? ` (${(avg / deal.usedPrice).toFixed(1)}x)` : ''}` : ''}`
+          : 'local resale still checking…'}</div>`
+    : '';
   return `<article class="card ${deal.eventType ? 'live-new' : ''}" data-asin="${esc(deal.asin)}">
     <div class="top">
       ${deal.image ? `<img class="thumb" src="${esc(deal.image)}" alt="" loading="lazy" onerror="this.style.display='none'">` : ''}
@@ -188,11 +250,12 @@ function cardHtml(deal) {
       ${deal.discountPct != null ? `<span class="off">${deal.discountPct}% off</span>` : ''}
       ${deal.savings ? `<span class="save">save ${money(deal.savings)}</span>` : ''}
     </div>
+    ${liveSummary}
     <div class="resaleRow">
       ${ebayBox(deal, r && r.ebay)}
-      ${localBox(deal, r && r.local)}
+      ${localBox(deal, r)}
     </div>
-    ${r ? '' : `<button class="checkBtn" data-check="${esc(deal.asin)}">Check resale (eBay sold + local)</button>`}
+    ${r && r.ebay ? '' : `<button class="checkBtn" data-check="${esc(deal.asin)}">Check eBay sold</button>`}
   </article>`;
 }
 
@@ -203,41 +266,184 @@ function render() {
   $('resultInfo').textContent = `${list.length} of ${state.deals.length} loaded deals shown`;
   bindCardButtons($('grid'));
 }
-function bindCardButtons(root) {
-  root.querySelectorAll('[data-check]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const deal = state.deals.find(d => d.asin === btn.dataset.check) ||
-        state.liveDeals?.find(d => d.asin === btn.dataset.check);
-      if (deal) checkResale(deal, btn);
-    });
+// Re-render after local prices fill in: full render only when sorting or
+// filtering by profit (debounced, scroll preserved); otherwise patch the
+// single card in place so hover/scroll aren't disturbed.
+const renderSoon = debounce(() => {
+  const y = window.scrollY;
+  render();
+  renderLiveHits();
+  window.scrollTo(0, y);
+}, 700);
+function refreshDealCard(asin) {
+  const f = filters();
+  if (f.sort === 'profit' || f.sort === 'margin' || f.minProfit !== '' || f.maxProfit !== '') {
+    renderSoon();
+    return;
+  }
+  document.querySelectorAll(`.card[data-asin="${asin}"]`).forEach(node => {
+    const deal = state.deals.find(d => d.asin === asin) ||
+      state.liveDeals.find(d => d.asin === asin);
+    if (!deal) return;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = cardHtml(deal);
+    node.replaceWith(tmp.firstElementChild);
   });
-  // Tap toggles the hover tooltip on touch screens.
+  bindCardButtons($('grid'));
+  bindCardButtons($('liveHits'));
+}
+function bindCardButtons(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-check]').forEach(btn => {
+    btn.onclick = () => {
+      const deal = state.deals.find(d => d.asin === btn.dataset.check) ||
+        state.liveDeals.find(d => d.asin === btn.dataset.check);
+      if (deal) checkEbay(deal, btn);
+    };
+  });
+  // Tap toggles the hover tooltip on touch screens; hover/tap also lazily
+  // loads the retail-ceiling + Poshmark extra info into the tooltip.
   root.querySelectorAll('.tip').forEach(tip => {
-    tip.addEventListener('click', e => { e.stopPropagation(); tip.classList.toggle('open'); });
+    tip.onclick = e => {
+      if (e.target.closest('a')) return;
+      e.stopPropagation();
+      tip.classList.toggle('open');
+      if (tip.dataset.extra) loadExtra(tip.dataset.extra);
+    };
+    tip.onmouseenter = () => { if (tip.dataset.extra) loadExtra(tip.dataset.extra); };
   });
 }
 
-async function checkResale(deal, btn) {
-  if (btn) { btn.disabled = true; btn.textContent = 'Checking resale…'; }
-  const title = encodeURIComponent(deal.title);
-  const [ebay, local] = await Promise.all([
-    api('/api/resale/ebay?title=' + title).catch(e => ({ configured: true, error: e.message, link: '#', query: '' })),
-    api('/api/resale/local?title=' + title).catch(e => ({ error: e.message, count: 0, items: [], links: { kijiji: '#', marketplace: '#' }, query: '' })),
-  ]);
-  state.resale.set(deal.asin, { ebay, local });
-  render();
-  renderLiveHits();
+async function checkEbay(deal, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking eBay sold…'; }
+  const ebay = await api('/api/resale/ebay?title=' + encodeURIComponent(deal.title))
+    .catch(e => ({ configured: true, error: e.message, link: '#', query: '' }));
+  resaleOf(deal.asin).ebay = ebay;
+  refreshDealCard(deal.asin);
+}
+
+// ---------- automatic local checks (client queue, visible first) ----------
+const localQueue = [];
+let localRunning = 0;
+function queueLocalChecks(deals) {
+  for (const deal of deals) {
+    const r = resaleOf(deal.asin);
+    if (r.localStatus) continue;
+    r.localStatus = 'queued';
+    localQueue.push(deal);
+  }
+  pumpLocalQueue();
+}
+function pumpLocalQueue() {
+  while (localRunning < 3 && localQueue.length) {
+    const deal = localQueue.shift();
+    const r = resaleOf(deal.asin);
+    if (r.localStatus === 'done') continue;
+    r.localStatus = 'checking';
+    localRunning++;
+    const ref = deal.newPrice || deal.usedPrice || '';
+    api(`/api/resale/local?title=${encodeURIComponent(deal.title)}&ref=${ref}`)
+      .then(local => { r.local = local; })
+      .catch(e => { r.local = { error: e.message, count: 0, items: [], links: null, query: '' }; })
+      .finally(() => {
+        r.localStatus = 'done';
+        localRunning--;
+        refreshDealCard(deal.asin);
+        for (const live of state.liveDeals) {
+          if (live.asin === deal.asin && live._alertPending) {
+            delete live._alertPending;
+            maybeAlert(live);
+          }
+        }
+        pumpLocalQueue();
+      });
+  }
+}
+
+// ---------- retail ceiling + Poshmark (lazy, hover/tap) ----------
+async function loadExtra(asin) {
+  const r = resaleOf(asin);
+  if (r.extra || r.extraLoading) { if (r.extra) fillExtra(asin); return; }
+  const deal = state.deals.find(d => d.asin === asin) ||
+    state.liveDeals.find(d => d.asin === asin);
+  if (!deal) return;
+  r.extraLoading = true;
+  try {
+    r.extra = await api(`/api/resale/extra?title=${encodeURIComponent(deal.title)}&ref=${deal.newPrice || ''}`);
+  } catch (e) {
+    r.extra = { error: e.message };
+  }
+  r.extraLoading = false;
+  fillExtra(asin);
+}
+function fillExtra(asin) {
+  const r = state.resale.get(asin);
+  const deal = state.deals.find(d => d.asin === asin) ||
+    state.liveDeals.find(d => d.asin === asin);
+  if (!r || !r.extra || !deal) return;
+  let html;
+  if (r.extra.error) {
+    html = `<span class="small">Retail/Poshmark check failed (${esc(r.extra.error)}).</span>`;
+  } else {
+    const { retail, poshmark } = r.extra;
+    const retailLinks = retail.links.map(l =>
+      `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.name)} ↗</a>`).join(' · ');
+    const retailLine = retail.best
+      ? `Retail new found: <strong>${money(retail.best.price)}</strong> at ${esc(retail.best.source)}${retail.warning ? ` — ⚠ well under Amazon's ${money(deal.newPrice)} “new” price, discount may be inflated` : ''}.`
+      : `Retail ceiling: check new price at ${retailLinks} (most retailers block automatic price reads).`;
+    const poshLine = poshmark.count
+      ? `Poshmark Canada sold: avg <strong>${money(poshmark.avgSold)}</strong> of ${poshmark.count} (<a href="${esc(poshmark.link)}" target="_blank" rel="noopener">sold search ↗</a>, shipped, not local).`
+      : `Poshmark Canada sold: no matches (<a href="${esc(poshmark.link)}" target="_blank" rel="noopener">sold search ↗</a>).`;
+    html = `<span class="small">${retailLine}<br>${poshLine}</span>`;
+  }
+  document.querySelectorAll(`[data-extra-info="${asin}"]`).forEach(el => { el.innerHTML = html; });
 }
 
 // ---------- live feed + alerts ----------
+const VOLUME_KEY = 'dealSniperVolume';
+function alertVolume() {
+  const v = Number($('volume').value);
+  return isFinite(v) ? Math.min(100, Math.max(0, v)) : 16;
+}
 function beep() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const o = ctx.createOscillator(); const g = ctx.createGain();
-    o.frequency.value = 880; g.gain.value = 0.08;
+    o.frequency.value = 880;
+    g.gain.value = (alertVolume() / 100) * 0.5;
     o.connect(g); g.connect(ctx.destination);
     o.start(); o.stop(ctx.currentTime + 0.18);
   } catch { /* no audio */ }
+}
+function notificationBody(deal) {
+  const avg = localAvg(deal);
+  const profit = localProfit(deal);
+  const lines = [
+    deal.title.slice(0, 110),
+    `Warehouse ${money(deal.usedPrice)}${deal.discountPct != null ? ` · ${deal.discountPct}% off on Amazon` : ''}${deal.newPrice ? ` (new ${money(deal.newPrice)})` : ''}`,
+    avg != null
+      ? `Local resale avg ${money(avg)}${profit != null ? ` · est. profit ${money(profit)}${deal.usedPrice ? ` (${(avg / deal.usedPrice).toFixed(1)}x)` : ''}` : ''}`
+      : 'Local resale still checking…',
+  ];
+  return lines.join('\n');
+}
+// Separate alert threshold: beep/notification/badge only when automatic
+// local profit clears the typed amount. Empty = alert on filters as before.
+function alertThreshold() {
+  const v = $('alertMinProfit').value;
+  return v === '' || v == null ? null : Number(v);
+}
+function maybeAlert(deal) {
+  if (!$('alertsOn').checked) return;
+  const threshold = alertThreshold();
+  if (threshold == null || isNaN(threshold)) { alertDeal(deal); return; }
+  const r = state.resale.get(deal.asin);
+  if (r && r.localStatus === 'done') {
+    const profit = localProfit(deal);
+    if (profit != null && profit >= threshold) alertDeal(deal);
+  } else {
+    deal._alertPending = true; // decide when auto local check completes
+  }
 }
 function alertDeal(deal) {
   state.alertCount++;
@@ -247,12 +453,12 @@ function alertDeal(deal) {
   document.title = `(${state.alertCount}) Deal Sniper — Canada Warehouse`;
   if ($('soundOn').checked) beep();
   if ('Notification' in window && Notification.permission === 'granted') {
-    new Notification('Deal sniper hit: ' + money(deal.usedPrice), {
-      body: deal.title.slice(0, 120), tag: deal.asin,
+    new Notification('Deal sniper hit: ' + money(deal.usedPrice) +
+      (deal.discountPct != null ? ` (${deal.discountPct}% off)` : ''), {
+      body: notificationBody(deal), tag: deal.asin,
     });
   }
 }
-state.liveDeals = [];
 function renderLiveHits() {
   const wrap = $('liveHitsWrap');
   wrap.classList.toggle('hidden', state.liveDeals.length === 0);
@@ -278,7 +484,10 @@ async function pollLive() {
       if (alertHits.length) {
         state.liveDeals = alertHits.concat(state.liveDeals).slice(0, 24);
         renderLiveHits();
-        if ($('alertsOn').checked) alertHits.forEach(alertDeal);
+        // Kick off auto local checks right away; the Live hit card fills
+        // in resale/profit when done (no second OS notification).
+        queueLocalChecks(alertHits);
+        alertHits.forEach(maybeAlert);
       }
     }
     state.firstLivePoll = false;
@@ -301,8 +510,10 @@ function applyFilters(f) {
   $('search').value = f.search || ''; $('category').value = f.category || '';
   $('sort').value = f.sort || '0'; $('minSavings').value = f.minSavings || '';
   $('minDifference').value = f.minDifference || ''; $('minUsed').value = f.minUsed || '';
-  $('maxUsed').value = f.maxUsed || ''; $('watchlist').value = f.watchlist || '';
+  $('maxUsed').value = f.maxUsed || ''; $('minProfit').value = f.minProfit || '';
+  $('maxProfit').value = f.maxProfit || ''; $('watchlist').value = f.watchlist || '';
   $('blocklist').value = f.blocklist || ''; $('onlyWatch').checked = !!f.onlyWatch;
+  $('alertMinProfit').value = f.alertMinProfit || '';
 }
 
 // ---------- wiring ----------
@@ -320,10 +531,23 @@ async function init() {
   } catch { /* config optional */ }
 
   refreshPresetSelect();
-  $('applyBtn').addEventListener('click', () => loadDeals(false));
-  $('search').addEventListener('keydown', e => { if (e.key === 'Enter') loadDeals(false); });
-  for (const id of ['category', 'sort', 'onlyWatch']) $(id).addEventListener('change', render);
-  for (const id of ['watchlist', 'blocklist']) $(id).addEventListener('input', render);
+
+  // Every filter auto-applies as you type — no Search button (v1.1).
+  // Client-side filters re-render instantly (debounced); search text and
+  // server sorts re-query DealForager through our server, debounced.
+  const renderDebounced = debounce(() => { render(); queueLocalChecks(visibleDeals()); }, 250);
+  const reloadDebounced = debounce(() => loadDeals(false), 450);
+  $('search').addEventListener('input', reloadDebounced);
+  for (const id of ['minSavings', 'minDifference', 'minUsed', 'maxUsed',
+    'minProfit', 'maxProfit', 'watchlist', 'blocklist']) {
+    $(id).addEventListener('input', renderDebounced);
+  }
+  for (const id of ['category', 'onlyWatch']) $(id).addEventListener('change', renderDebounced);
+  $('sort').addEventListener('change', () => {
+    if (['0', '1', '2', '3', '4'].includes($('sort').value)) reloadDebounced();
+    else renderDebounced();
+  });
+
   $('loadMore').addEventListener('click', () => loadDeals(true));
   $('clearLive').addEventListener('click', () => {
     state.liveDeals = []; state.alertCount = 0;
@@ -331,21 +555,60 @@ async function init() {
     document.title = 'Deal Sniper — Canada Warehouse';
     renderLiveHits();
   });
+
+  // Volume slider (remembered) + test beep.
+  const savedVolume = localStorage.getItem(VOLUME_KEY);
+  if (savedVolume != null && savedVolume !== '') $('volume').value = savedVolume;
+  $('volume').addEventListener('input', () => {
+    localStorage.setItem(VOLUME_KEY, $('volume').value);
+  });
+  $('testBeep').addEventListener('click', beep);
+  const ALERT_PROFIT_KEY = 'dealSniperAlertMinProfit';
+  const savedAlertProfit = localStorage.getItem(ALERT_PROFIT_KEY);
+  if (savedAlertProfit != null) $('alertMinProfit').value = savedAlertProfit;
+  $('alertMinProfit').addEventListener('input', () => {
+    localStorage.setItem(ALERT_PROFIT_KEY, $('alertMinProfit').value);
+  });
+
   $('notifyBtn').addEventListener('click', async () => {
     if (!('Notification' in window)) { alert('This browser does not support notifications.'); return; }
     const perm = await Notification.requestPermission();
     $('notifyBtn').textContent = perm === 'granted' ? 'Notifications on ✓' : 'Notifications blocked';
   });
+  if ('Notification' in window && Notification.permission === 'granted') {
+    $('notifyBtn').textContent = 'Notifications on ✓';
+  }
+  $('testNotify').addEventListener('click', async () => {
+    if (!('Notification' in window)) { alert('This browser does not support notifications.'); return; }
+    let perm = Notification.permission;
+    if (perm === 'default') perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      alert('Notifications are blocked for this site. Allow them in your browser site settings, then try again.');
+      $('notifyBtn').textContent = 'Notifications blocked';
+      return;
+    }
+    $('notifyBtn').textContent = 'Notifications on ✓';
+    const sample = visibleDeals()[0] || state.deals[0];
+    if (sample) {
+      new Notification('Deal sniper test: ' + money(sample.usedPrice) +
+        (sample.discountPct != null ? ` (${sample.discountPct}% off)` : ''), {
+        body: notificationBody(sample), tag: 'deal-sniper-test',
+      });
+    } else {
+      new Notification('Deal sniper test', { body: 'Notifications are working.' });
+    }
+  });
+
   $('bulkResale').addEventListener('click', async () => {
     const btn = $('bulkResale');
-    const todo = visibleDeals().filter(d => !state.resale.has(d.asin)).slice(0, 20);
+    const todo = visibleDeals().filter(d => !(state.resale.get(d.asin) || {}).ebay).slice(0, 20);
     btn.disabled = true;
     for (let i = 0; i < todo.length; i++) {
-      btn.textContent = `Checking resale ${i + 1}/${todo.length}…`;
-      await checkResale(todo[i]);
+      btn.textContent = `Checking eBay sold ${i + 1}/${todo.length}…`;
+      await checkEbay(todo[i]);
     }
     btn.disabled = false;
-    btn.textContent = 'Check resale for visible deals';
+    btn.textContent = 'Check eBay sold for visible deals';
   });
   $('presetSave').addEventListener('click', () => {
     const name = prompt('Preset name (e.g. Tools 60%+ under $100):');
@@ -378,6 +641,6 @@ async function init() {
 
   await loadDeals(false);
   pollLive();
-  setInterval(pollLive, 10000);
+  setInterval(pollLive, 3000); // v1.1: browser polls server every 3s (was 10s)
 }
 init();

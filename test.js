@@ -90,8 +90,85 @@ check('parseKijijiListings reads JSON-LD asking prices', () => {
 
 check('link-outs', () => {
   assert.ok(lib.ebaySoldSearchUrl('dewalt drill').includes('LH_Sold=1'));
-  assert.ok(lib.kijijiSearchUrl('Dewalt Drill!').includes('/b-buy-sell/red-deer/dewalt-drill/k0c10l1700136'));
+  assert.ok(lib.kijijiSearchUrl('Dewalt Drill!').includes('/b-buy-sell/alberta/dewalt-drill/k0c10l9003'));
+  assert.ok(lib.kijijiSearchUrl('dewalt drill', 'canada').includes('/b-buy-sell/canada/dewalt-drill/k0c10l0'));
   assert.ok(lib.marketplaceSearchUrl('dewalt drill').includes('facebook.com/marketplace/search'));
+});
+
+
+check('isJunkPrice excludes placeholders and too-cheap', () => {
+  for (const p of [1, 2, 111, 123, 1234, 12345, 1111, 999, 9999, 2222]) {
+    assert.strictEqual(lib.isJunkPrice(p, 300), true, String(p));
+  }
+  assert.strictEqual(lib.isJunkPrice(5, 300), true);   // suspiciously cheap vs $300 item
+  for (const p of [20, 50, 99.99, 150, 250]) {
+    assert.strictEqual(lib.isJunkPrice(p, 300), false, String(p));
+  }
+});
+
+check('filterComps: match, junk, dedupe, outlier trim, avg of 3+', () => {
+  const listings = [
+    { title: 'DeWalt drill driver', price: 50, source: 'Kijiji', location: 'Calgary, AB', url: 'u1' },
+    { title: 'Dewalt cordless drill', price: 70, source: 'TownPost', location: 'Leduc, AB', url: 'u2' },
+    { title: 'DEWALT DRILL', price: 60, source: 'Craigslist Calgary', location: 'Calgary, AB', url: 'u3' },
+    { title: 'DeWalt drill driver', price: 50, source: 'Used.ca', location: null, url: 'u4' }, // duplicate
+    { title: 'DeWalt drill', price: 1, source: 'Kijiji', url: 'u5' },        // junk $1
+    { title: 'DeWalt drill', price: 1234, source: 'Kijiji', url: 'u6' },     // placeholder
+    { title: 'Makita drill', price: 55, source: 'Kijiji', url: 'u7' },       // wrong brand
+    { title: 'DeWalt drill press industrial', price: 900, source: 'Kijiji', url: 'u8' }, // outlier / above new price
+    { title: 'Random stuff', price: 40, source: 'Kijiji', url: 'u9' },       // no match
+  ];
+  const comps = lib.filterComps(listings, 'dewalt drill', 150);
+  assert.strictEqual(comps.length, 3);
+  const s = lib.summarizeComps(comps, 'alberta');
+  assert.strictEqual(s.count, 3);
+  assert.ok(near(s.avgAsking, 60));
+  assert.strictEqual(s.lowConfidence, false);
+  assert.strictEqual(s.scope, 'alberta');
+  const thin = lib.summarizeComps(comps.slice(0, 2), 'canada');
+  assert.strictEqual(thin.lowConfidence, true);
+});
+
+check('parseTownPostListings reads cards', () => {
+  const html = `<a class="block h-full" href="/marketplace/leduc/tools/dewalt-drill/123"><div>
+    <span title="$25">$25</span><span data-testid="ad-title">DeWALT drill</span>
+    <span data-testid="town-name" title="Leduc, AB">Leduc, AB</span></div></a>`;
+  const out = lib.parseTownPostListings(html);
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].price, 25);
+  assert.strictEqual(out[0].source, 'TownPost');
+  assert.strictEqual(out[0].location, 'Leduc, AB');
+  assert.ok(out[0].url.startsWith('https://townpost.ca/marketplace/'));
+});
+
+check('parseJsonLdListings reads Craigslist + pairs view links', () => {
+  const html = `<script type="application/ld+json" id="ld_searchpage_results">
+    {"@type":"ItemList","itemListElement":[{"item":{"@type":"Product","name":"Dewalt drill",
+    "offers":{"price":"40.00","priceCurrency":"CAD","availableAtOrFrom":{"address":
+    {"addressLocality":"Calgary","addressRegion":"AB"}}}}}]}</script>
+    <a href="https://www.craigslist.org/view/d/calgary-dewalt-drill/abc">x</a>`;
+  const out = lib.parseJsonLdListings(html, 'Craigslist Calgary');
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].price, 40);
+  assert.strictEqual(out[0].location, 'Calgary, AB');
+  assert.ok(out[0].url.includes('/view/d/'));
+});
+
+check('parsePoshmarkSold reads sold tiles; Used.ca challenge = empty', () => {
+  const html = `<a href="/listing/Nike-Shoes-abc123" data-et-name="listing"><span class="tile-grid-redesign__title">
+    Nike Shoes size 9</span><span class="tile-grid-redesign__price-current"> C$45 </span></a>`;
+  const out = lib.parsePoshmarkSold(html);
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].price, 45);
+  assert.deepStrictEqual(lib.parseUsedCaListings('<title>Just a moment...</title>'), []);
+});
+
+check('v1.1 link-outs', () => {
+  assert.ok(lib.townpostSearchUrl('dewalt drill').includes('townpost.ca/buysell?query=dewalt%20drill'));
+  assert.ok(lib.usedCaSearchUrl('drill').includes('filter_province=alberta'));
+  assert.ok(lib.craigslistSearchUrl('edmonton', 'drill').includes('edmonton.craigslist.org'));
+  assert.ok(lib.poshmarkSoldUrl('nike').includes('availability=sold_out'));
+  assert.strictEqual(lib.retailSearchUrls('drill').length, 4);
 });
 
 console.log(`\nAll ${passed} tests passed.`);
