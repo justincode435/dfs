@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Deal Sniper — Canada Warehouse</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>🎯 Deal Sniper <span class="sub">Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
+  <div id="status">
+    <span id="liveDot" class="dot off" title="Live feed"></span>
+    <span id="statusText">loading…</span>
+    <span id="alertBadge" class="badge hidden">0</span>
+  </div>
+</header>
+
+<div id="warnBanner" class="warn hidden"></div>
+
+<section id="controls">
+  <div class="row">
+    <input id="search" type="search" placeholder="Search deals (e.g. dewalt, lego, -refurbished)" autocomplete="off">
+    <select id="category"><option value="">All categories</option></select>
+    <select id="sort" title="Sort order">
+      <option value="0">Sort: Deal rating</option>
+      <option value="4">Sort: Most recent change</option>
+      <option value="1">Sort: Discount %</option>
+      <option value="2">Sort: $ savings</option>
+      <option value="3">Sort: Price low → high</option>
+      <option value="price-desc">Sort: Price high → low</option>
+      <option value="margin">Sort: Margin vs resale (checked deals)</option>
+    </select>
+    <button id="applyBtn" class="primary">Search</button>
+  </div>
+  <div class="row small">
+    <label>Min discount % <input id="minSavings" type="number" min="0" max="99" placeholder="0"></label>
+    <label>Min $ savings <input id="minDifference" type="number" min="0" placeholder="0"></label>
+    <label>Price $ <input id="minUsed" type="number" min="0" placeholder="min"> – <input id="maxUsed" type="number" min="0" placeholder="max"></label>
+    <label class="grow">Watch keywords <input id="watchlist" type="text" placeholder="comma, separated"></label>
+    <label class="grow">Block keywords <input id="blocklist" type="text" placeholder="comma, separated"></label>
+    <label><input id="onlyWatch" type="checkbox"> Only watchlist hits</label>
+  </div>
+  <div class="row small">
+    <select id="presetSelect"><option value="">Saved presets…</option></select>
+    <button id="presetSave">Save preset</button>
+    <button id="presetDelete">Delete preset</button>
+    <span class="spacer"></span>
+    <label><input id="alertsOn" type="checkbox" checked> Alerts for new matches</label>
+    <label><input id="soundOn" type="checkbox"> Sound</label>
+    <button id="notifyBtn">Enable browser notifications</button>
+    <button id="bulkResale">Check resale for visible deals</button>
+  </div>
+  <div class="row small muted">
+    <span id="resultInfo"></span>
+    <span class="spacer"></span>
+    <span>Deals via DealForager Canada feed · eBay sold via SoldComps.io (when key set) · Local = Kijiji Red Deer asking prices</span>
+  </div>
+</section>
+
+<section id="liveHitsWrap" class="hidden">
+  <h2>⚡ Live hits <span class="muted">(new / reactivated / price drops matching your filters)</span>
+    <button id="clearLive">Clear</button></h2>
+  <div id="liveHits" class="grid"></div>
+</section>
+
+<main id="grid" class="grid"></main>
+<div class="center"><button id="loadMore" class="hidden">Load more deals</button></div>
+<p id="emptyMsg" class="center muted hidden">No deals match. Loosen the filters or clear the blocklist.</p>
+
+<footer class="muted">
+  Personal tool. Prices can change or sell out on Amazon.ca — always confirm there before buying.
+  eBay numbers are plain sold prices (fees/shipping ignored, per your rule), converted USD→CAD at the daily rate shown on hover.
+  Local numbers are asking prices, not confirmed sales.
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

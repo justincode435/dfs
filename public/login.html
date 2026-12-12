@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Deal Sniper — login</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main class="login">
+  <h1>🎯 Deal Sniper</h1>
+  <p id="failed" class="warn hidden">Wrong password, try again.</p>
+  <form method="POST" action="/login">
+    <label>Password <input type="password" name="password" autofocus autocomplete="current-password"></label>
+    <button class="primary" type="submit">Log in</button>
+  </form>
+</main>
+<script>
+  if (new URLSearchParams(location.search).get('login') === 'failed') {
+    document.getElementById('failed').classList.remove('hidden');
+  }
+</script>
+</body>
+</html>
