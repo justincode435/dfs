@@ -10,7 +10,7 @@
 </head>
 <body>
 <header>
-  <h1>🎯 Deal Sniper <span class="sub">v1.2 · Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
+  <h1>🎯 Deal Sniper <span class="sub">v1.3 · Amazon.ca Warehouse · CA$ · double-your-money bar</span></h1>
   <div id="status">
     <span id="liveDot" class="dot off" title="Live feed"></span>
     <span id="statusText">loading…</span>
@@ -24,7 +24,14 @@
 <section id="controls">
   <div class="row">
     <input id="search" type="search" placeholder="Search deals (e.g. dewalt, lego, -refurbished)" autocomplete="off">
-    <span id="categoryWrap" class="small"><button id="categoryAll" type="button">All categories</button> <span id="categoryChecks"></span></span>
+    <span id="categoryWrap" class="dropdown">
+      <button id="categoryBtn" type="button" aria-haspopup="true" aria-expanded="false">Categories: All ▾</button>
+      <div id="categoryPanel" class="dropdownPanel hidden" role="group" aria-label="Categories">
+        <div class="dropdownHead"><span>Categories</span><button id="categoryAll" type="button">All categories</button></div>
+        <div id="categoryChecks"></div>
+        <div class="muted dropdownHint">Tick any number — none ticked means all.</div>
+      </div>
+    </span>
     <select id="sort" title="Sort order">
       <option value="0">Sort: Deal rating</option>
       <option value="4" selected>Sort: Most recent change</option>
@@ -64,7 +71,8 @@
     <label>Volume <input id="volume" type="range" min="0" max="100" value="16"></label>
     <button id="testBeep">Test beep</button>
     <label><input id="notifyToggle" type="checkbox" checked> Pop-up notifications</label>
-    <button id="notifyBtn">Enable browser notifications</button>
+    <button id="notifyBtn" class="hidden">Enable browser notifications</button>
+    <span id="notifyBlocked" class="muted hidden">Notifications blocked — allow them in your browser site settings</span>
     <button id="testNotify">Test notification</button>
     <button id="bulkResale">Check eBay sold for visible deals</button>
   </div>

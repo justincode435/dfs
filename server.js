@@ -555,7 +555,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/config') {
       catalogState.lastClientAsk = Date.now();
       return sendJson(res, 200, {
-        version: '1.2',
+        version: '1.3',
         ebayConfigured: !!SOLDCOMPS_API_KEY,
         passwordSet: !!APP_PASSWORD,
         categories: Object.keys(lib.CATEGORIES_CA),

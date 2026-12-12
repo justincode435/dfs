@@ -163,7 +163,7 @@ function x2Badge(buy, resale) {
 }
 
 function ebayBox(deal, ebay) {
-  if (!ebay) return `<div class="resaleBox"><div class="label"><span>eBay last sold</span></div><div class="small">Click “Check eBay sold” — manual on purpose, to save your free monthly checks.</div></div>`;
+  if (!ebay) return `<div class="resaleBox"><div class="label"><span>eBay last sold</span></div><button class="checkBtn" data-check="${esc(deal.asin)}">Check eBay sold</button><div class="small">Manual on purpose, to save your free monthly checks.</div></div>`;
   if (!ebay.configured) {
     return `<div class="resaleBox"><div class="label"><span>eBay last sold</span></div>
       <div class="small">No sold-data key set yet.</div>
@@ -279,7 +279,6 @@ function cardHtml(deal) {
       ${ebayBox(deal, r && r.ebay)}
       ${localBox(deal, r)}
     </div>
-    ${r && r.ebay ? '' : `<button class="checkBtn" data-check="${esc(deal.asin)}">Check eBay sold</button>`}
   </article>`;
 }
 
@@ -601,6 +600,32 @@ async function pollLive() {
   }
 }
 
+// ---------- categories dropdown + notifications controls (v1.3) ----------
+// Button label mirrors the ticked categories: none ticked = all.
+function updateCategoryLabel() {
+  const btn = $('categoryBtn');
+  if (!btn) return;
+  const n = document.querySelectorAll('.categoryCheck:checked').length;
+  btn.textContent = n ? `Categories (${n}) ▾` : 'Categories: All ▾';
+}
+// The "Pop-up notifications" checkbox is the one on/off control. The
+// permission button only shows while the browser hasn't decided yet;
+// once granted it disappears (it used to sit there saying
+// "Notifications on ✓" doing nothing), and if blocked a plain note
+// explains where to fix it.
+function syncNotifyControls() {
+  const btn = $('notifyBtn'), blocked = $('notifyBlocked');
+  if (!btn || !blocked) return;
+  if (!('Notification' in window)) {
+    btn.classList.add('hidden');
+    blocked.textContent = 'Notifications not supported in this browser';
+    blocked.classList.remove('hidden');
+    return;
+  }
+  btn.classList.toggle('hidden', Notification.permission !== 'default');
+  blocked.classList.toggle('hidden', Notification.permission !== 'denied');
+}
+
 // ---------- presets ----------
 const PRESET_KEY = 'dealSniperPresets';
 function loadPresets() {
@@ -618,6 +643,7 @@ function applyFilters(f) {
   document.querySelectorAll('.categoryCheck').forEach(el => {
     el.checked = cats.includes(el.value);
   });
+  updateCategoryLabel();
   $('sort').value = f.sort || '4'; $('minSavings').value = f.minSavings || '';
   $('minDifference').value = f.minDifference || ''; $('minUsed').value = f.minUsed || '';
   $('maxUsed').value = f.maxUsed || ''; $('minProfit').value = f.minProfit || '';
@@ -644,8 +670,8 @@ async function init() {
       label.appendChild(box);
       label.appendChild(document.createTextNode(' ' + c));
       checks.appendChild(label);
-      checks.appendChild(document.createTextNode(' '));
     }
+    updateCategoryLabel();
     const warnings = [];
     if (!state.config.passwordSet) warnings.push('⚠ APP_PASSWORD is not set on the server — anyone with this link can open it. Set it in Render → Environment.');
     if (!state.config.ebayConfigured) warnings.push('eBay sold numbers need a free SoldComps.io key: set SOLDCOMPS_API_KEY in Render → Environment (see README). Until then the eBay box links out to eBay sold search.');
@@ -681,10 +707,32 @@ async function init() {
   }
   $('onlyWatch').addEventListener('change', applyClientFiltersNow);
   document.querySelectorAll('.categoryCheck').forEach(el =>
-    el.addEventListener('change', () => { applyClientFiltersNow(); reloadDebounced(); }));
+    el.addEventListener('change', () => {
+      updateCategoryLabel();
+      applyClientFiltersNow(); reloadDebounced();
+    }));
   $('categoryAll').addEventListener('click', () => {
     document.querySelectorAll('.categoryCheck').forEach(el => { el.checked = false; });
+    updateCategoryLabel();
     applyClientFiltersNow(); reloadDebounced();
+  });
+  // Categories dropdown panel: opens/closes from the button, stays open
+  // while ticking, closes on outside click or Escape.
+  const catBtn = $('categoryBtn'), catPanel = $('categoryPanel');
+  const setCategoryOpen = open => {
+    catPanel.classList.toggle('hidden', !open);
+    catBtn.setAttribute('aria-expanded', String(open));
+  };
+  catBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    setCategoryOpen(catPanel.classList.contains('hidden'));
+  });
+  catPanel.addEventListener('click', e => e.stopPropagation());
+  document.addEventListener('click', e => {
+    if (!$('categoryWrap').contains(e.target)) setCategoryOpen(false);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') setCategoryOpen(false);
   });
   document.querySelectorAll('.eventType').forEach(el =>
     el.addEventListener('change', applyClientFiltersNow));
@@ -751,24 +799,23 @@ async function init() {
     localStorage.setItem(ALERT_PROFIT_KEY, $('alertMinProfit').value);
   });
 
+  // Permission button only exists until the browser decides; after that
+  // the Pop-up notifications checkbox above is the sole control (v1.3).
+  syncNotifyControls();
   $('notifyBtn').addEventListener('click', async () => {
     if (!('Notification' in window)) { alert('This browser does not support notifications.'); return; }
-    const perm = await Notification.requestPermission();
-    $('notifyBtn').textContent = perm === 'granted' ? 'Notifications on ✓' : 'Notifications blocked';
+    await Notification.requestPermission();
+    syncNotifyControls();
   });
-  if ('Notification' in window && Notification.permission === 'granted') {
-    $('notifyBtn').textContent = 'Notifications on ✓';
-  }
   $('testNotify').addEventListener('click', async () => {
     if (!('Notification' in window)) { alert('This browser does not support notifications.'); return; }
     let perm = Notification.permission;
     if (perm === 'default') perm = await Notification.requestPermission();
+    syncNotifyControls();
     if (perm !== 'granted') {
       alert('Notifications are blocked for this site. Allow them in your browser site settings, then try again.');
-      $('notifyBtn').textContent = 'Notifications blocked';
       return;
     }
-    $('notifyBtn').textContent = 'Notifications on ✓';
     const sample = visibleDeals()[0] || state.deals[0];
     if (sample) {
       new Notification('Deal sniper test: ' + money(sample.usedPrice) +
